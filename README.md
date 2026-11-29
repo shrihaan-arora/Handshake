@@ -8,11 +8,12 @@ Designed to feel like a first-party Apple application: minimalist, subtle, clean
 
 ## Capabilities (V1 Roadmap)
 
-- **Lock Mac Screen:** Immediately locks the paired MacBook display.
-- **Put Mac to Sleep:** Places the host Mac into low-power system sleep.
-- **Paired Device Status:** Real-time visibility into connection and power state.
+- **Put Mac to Sleep:** Places the host Mac into low-power system sleep via an authenticated, signed, two-stage handshake.
+- **Session Controls (Disconnect & Reconnect):** Cleanly release and re-establish ephemeral session keys without destructive unpairing.
+- **Paired Device Status:** Real-time visibility into connection, Bonjour service, and device trust state.
 - **Secure QR Pairing:** Out-of-band ephemeral key agreement with 6-digit SAS verification.
 - **Zero Cloud Footprint:** Direct local peer-to-peer transport only. No telemetry or command-routing servers.
+- **Comprehensive Audit Trail:** SQLite persistence of authenticated events and cryptographic receipts.
 
 ---
 
@@ -57,15 +58,20 @@ Handshake/
 
 ## Building & Testing
 
+### Clone Repository
+```bash
+git clone https://github.com/shrihaan-arora/Handshake.git
+cd Handshake
+```
+
 ### Test HandshakeCore (Shared Package)
 ```bash
-cd Packages/HandshakeCore
-swift test
+swift test --package-path Packages/HandshakeCore
 ```
 
 ### Build macOS Host Companion
 ```bash
-xcodebuild -project Handshake.xcodeproj -scheme Handshake-macOS build
+xcodebuild -project Handshake.xcodeproj -scheme Handshake-macOS -destination 'platform=macOS' build
 ```
 
 ### Build iOS Client Application
@@ -79,7 +85,9 @@ xcodebuild -project Handshake.xcodeproj -scheme Handshake-iOS -destination 'gene
 
 - **Phase 1: Foundation, Design System & Native Applications** — Completed
 - **Phase 2: Cryptographic Engine & Mutual P-256 Pairing** — Completed
-- **Phase 3: Secure Local Network & Authenticated System Actions (Lock & Sleep)** — Completed
+- **Phase 3: Secure Local Network & Authenticated System Action (Sleep Mac)** — Completed
 - **Phase 4: SQLite Audit Database, Command History & Multi-Stage Pairing Diagnostics** — Completed
 - **Phase 5: Visual Identity (AppIcon Assets), Root-Layer Camera Preview & Reliability Telemetry** — Completed
-- **Automated Verification:** 161 unit, integration, and adversarial tests passing with 0 failures.
+- **Phase 6: V1 Simplification & macOS App Icon Integration** — Completed (Sleep Mac streamlined as sole primary action; Lock Screen isolated; native 1024px AppIcon.icns in Dock & Finder).
+- **Phase 7: Phase 1 Security Remediation & BLE Hardening** — Completed (PSK exclusion from `TrustRecord` JSON, Keychain update atomicity, persistent PSK deletion journal & rollback quarantine, and BLE recipient/ack pinning; see `SECURITY-REMEDIATION-PHASE-1.md`).
+- **Automated Verification:** 222 unit, integration, and adversarial tests passing across `HandshakeCoreTests` with 0 failures.

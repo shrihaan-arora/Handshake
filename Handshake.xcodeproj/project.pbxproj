@@ -15,10 +15,12 @@
 		C3FF92E98E3A65F694D0DCA6 /* SecurityShieldBadge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E6FD493987AD46F11421D61 /* SecurityShieldBadge.swift */; };
 		10F06B36E1D98255BE18C7B8 /* StatusPillView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37CB9695DEE7334D88F50887 /* StatusPillView.swift */; };
 		091244B5669E5DEED53FEA7D /* HandshakeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC0D2FFDD0C8C2DCD93A018E /* HandshakeApp.swift */; };
+		20C4AA59BC282595EDCBBB6F /* BLEPairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 119CD8AA7EAD733002B9D4F7 /* BLEPairingView.swift */; };
 		782D4BA9F92459332F35BEA7 /* CameraManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7EDE0E10043B1ACC467C12A /* CameraManager.swift */; };
 		0CE0015E863DB949314EB3EA /* CameraPermissionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 026996BA9E680D5B03D61083 /* CameraPermissionManager.swift */; };
 		D72B7B80AA0383CC61324E1A /* PairingScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19B1FC244756EA8EA650EE8C /* PairingScannerView.swift */; };
 		CEFD6A2F8A1DCD5377345425 /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE56925AE2B4AF0E107B98DD /* QRScannerView.swift */; };
+		3BE17AD1F69713C0F7FA4332 /* ConnectionDiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B715571E7198B288AA977C1F /* ConnectionDiagnosticsView.swift */; };
 		718E07E3F2CD92240596D5EF /* SecurityAuditView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81AD80EC33C860F22C1853B9 /* SecurityAuditView.swift */; };
 		BD9E5A8839388E598F70C767 /* DashboardViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D947704831C92065C6E978CA /* DashboardViewModel.swift */; };
 		EA08B9B12B902841058E1345 /* iPhoneDashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FC4C1BF7C2A23EF38FE5D2F /* iPhoneDashboardView.swift */; };
@@ -33,6 +35,7 @@
 		288E4C43AAF0EF5B4CAAC8DD /* CommandHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4AEBAFEE65D84C427F419EBC /* CommandHistoryView.swift */; };
 		3CA308BCB1EC46C1EAFE15F4 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 54B0FD91135BBAD54649EA3E /* Assets.xcassets */; };
 		FF328F9A32CE72F5363CDE24 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 639D3A1ACF17F5AC027FF4BD /* Assets.xcassets */; };
+		F036126F2E29BD2BE3FD0DF0 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = 01D68E173B2D6EB3B7A61215 /* AppIcon.icns */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -42,10 +45,12 @@
 		6E6FD493987AD46F11421D61 /* SecurityShieldBadge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/DesignSystem/SecurityShieldBadge.swift"; sourceTree = "<group>"; };
 		37CB9695DEE7334D88F50887 /* StatusPillView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/DesignSystem/StatusPillView.swift"; sourceTree = "<group>"; };
 		EC0D2FFDD0C8C2DCD93A018E /* HandshakeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/App/HandshakeApp.swift"; sourceTree = "<group>"; };
+		119CD8AA7EAD733002B9D4F7 /* BLEPairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Pairing/BLEPairingView.swift"; sourceTree = "<group>"; };
 		F7EDE0E10043B1ACC467C12A /* CameraManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Pairing/CameraManager.swift"; sourceTree = "<group>"; };
 		026996BA9E680D5B03D61083 /* CameraPermissionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Pairing/CameraPermissionManager.swift"; sourceTree = "<group>"; };
 		19B1FC244756EA8EA650EE8C /* PairingScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Pairing/PairingScannerView.swift"; sourceTree = "<group>"; };
 		EE56925AE2B4AF0E107B98DD /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Pairing/QRScannerView.swift"; sourceTree = "<group>"; };
+		B715571E7198B288AA977C1F /* ConnectionDiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Security/ConnectionDiagnosticsView.swift"; sourceTree = "<group>"; };
 		81AD80EC33C860F22C1853B9 /* SecurityAuditView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Security/SecurityAuditView.swift"; sourceTree = "<group>"; };
 		D947704831C92065C6E978CA /* DashboardViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Dashboard/DashboardViewModel.swift"; sourceTree = "<group>"; };
 		8FC4C1BF7C2A23EF38FE5D2F /* iPhoneDashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Dashboard/iPhoneDashboardView.swift"; sourceTree = "<group>"; };
@@ -62,6 +67,7 @@
 		D641E469EF756FDF2D13619C /* Handshake-macOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Handshake-macOS.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		54B0FD91135BBAD54649EA3E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Applications/Handshake-iOS/Assets.xcassets"; sourceTree = "<group>"; };
 		639D3A1ACF17F5AC027FF4BD /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Applications/Handshake-macOS/Assets.xcassets"; sourceTree = "<group>"; };
+		01D68E173B2D6EB3B7A61215 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = "Applications/Handshake-macOS/Resources/AppIcon.icns"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -103,10 +109,12 @@
 				6E6FD493987AD46F11421D61 /* SecurityShieldBadge.swift */,
 				37CB9695DEE7334D88F50887 /* StatusPillView.swift */,
 				EC0D2FFDD0C8C2DCD93A018E /* HandshakeApp.swift */,
+				119CD8AA7EAD733002B9D4F7 /* BLEPairingView.swift */,
 				F7EDE0E10043B1ACC467C12A /* CameraManager.swift */,
 				026996BA9E680D5B03D61083 /* CameraPermissionManager.swift */,
 				19B1FC244756EA8EA650EE8C /* PairingScannerView.swift */,
 				EE56925AE2B4AF0E107B98DD /* QRScannerView.swift */,
+				B715571E7198B288AA977C1F /* ConnectionDiagnosticsView.swift */,
 				81AD80EC33C860F22C1853B9 /* SecurityAuditView.swift */,
 				D947704831C92065C6E978CA /* DashboardViewModel.swift */,
 				8FC4C1BF7C2A23EF38FE5D2F /* iPhoneDashboardView.swift */,
@@ -128,6 +136,7 @@
 				632B738E65B6B73612DE0F51 /* MacDashboardViewModel.swift */,
 				4AEBAFEE65D84C427F419EBC /* CommandHistoryView.swift */,
 				639D3A1ACF17F5AC027FF4BD /* Assets.xcassets */,
+				01D68E173B2D6EB3B7A61215 /* AppIcon.icns */,
 			);
 			name = "Handshake-macOS";
 			sourceTree = "<group>";
@@ -247,6 +256,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				FF328F9A32CE72F5363CDE24 /* Assets.xcassets in Resources */,
+				F036126F2E29BD2BE3FD0DF0 /* AppIcon.icns in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -263,10 +273,12 @@
 				C3FF92E98E3A65F694D0DCA6 /* SecurityShieldBadge.swift in Sources */,
 				10F06B36E1D98255BE18C7B8 /* StatusPillView.swift in Sources */,
 				091244B5669E5DEED53FEA7D /* HandshakeApp.swift in Sources */,
+				20C4AA59BC282595EDCBBB6F /* BLEPairingView.swift in Sources */,
 				782D4BA9F92459332F35BEA7 /* CameraManager.swift in Sources */,
 				0CE0015E863DB949314EB3EA /* CameraPermissionManager.swift in Sources */,
 				D72B7B80AA0383CC61324E1A /* PairingScannerView.swift in Sources */,
 				CEFD6A2F8A1DCD5377345425 /* QRScannerView.swift in Sources */,
+				3BE17AD1F69713C0F7FA4332 /* ConnectionDiagnosticsView.swift in Sources */,
 				718E07E3F2CD92240596D5EF /* SecurityAuditView.swift in Sources */,
 				BD9E5A8839388E598F70C767 /* DashboardViewModel.swift in Sources */,
 				EA08B9B12B902841058E1345 /* iPhoneDashboardView.swift in Sources */,
