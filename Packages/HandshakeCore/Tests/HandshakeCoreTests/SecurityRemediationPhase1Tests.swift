@@ -415,4 +415,205 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
         XCTAssertTrue(trusted)
         XCTAssertNotNil(psk)
     }
+
+    // MARK: - D. PR #1 Review Regression Tests (Migration Failure, Stale PSKs, Atomic Rollback)
+
+    func testLegacyMigrationSaveFailureRetainsLegacyPSKAndBlocksOverwrite() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.legacy.save.fail"
+        let id = UUID()
+        let pskAccount = "\(account).psk.\(id.uuidString)"
+        let peer = makeSyntheticIdentity(displayName: "Legacy Phone", deviceType: .iPhone)
+        let syntheticPSKData = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let syntheticPSKHex = syntheticPSKData.hexString
+
+        let peerJSON = try XCTUnwrap(String(data: try JSONEncoder().encode(peer), encoding: .utf8))
+        let legacyJSON = """
+        [
+          {
+            "id": "\(id.uuidString)",
+            "peer": \(peerJSON),
+            "pairedAt": 0,
+            "lastSeenAt": 0,
+            "isRevoked": false,
+            "authorizedCapabilities": ["lock_screen"],
+            "preSharedKeyHex": "\(syntheticPSKHex)"
+          }
+        ]
+        """
+        try kc.save(data: XCTUnwrap(legacyJSON.data(using: .utf8)), forAccount: account)
+        kc.failOnSaveAccount = pskAccount
+
+        let store = TrustStore(keychain: kc, storageAccount: account)
+
+        // Legacy PSK must not be discarded when Keychain save fails
+        let loaded = await store.getRecord(id: id)
+        XCTAssertEqual(loaded?.preSharedKeyHex, syntheticPSKHex)
+        XCTAssertFalse(kc.contains(account: pskAccount))
+
+        let fallbackPSK = await store.retrievePreSharedKey(forPeerId: id)
+        XCTAssertEqual(fallbackPSK?.withUnsafeBytes { Data($0) }, syntheticPSKData)
+
+        // Updating metadata must fail rather than overwriting the only persistent copy of the PSK
+        do {
+            try await store.updateLastSeen(id: id, date: Date())
+            XCTFail("Expected legacyMigrationFailed error")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .legacyMigrationFailed(id))
+        }
+        let persistedJSONAfterFail = try XCTUnwrap(String(data: try kc.retrieve(forAccount: account), encoding: .utf8))
+        XCTAssertTrue(persistedJSONAfterFail.contains(syntheticPSKHex))
+
+        // Once Keychain save recovers, updateLastSeen retries migration cleanly and strips inline PSK
+        kc.failOnSaveAccount = nil
+        try await store.updateLastSeen(id: id, date: Date())
+        XCTAssertTrue(kc.contains(account: pskAccount))
+        let migratedRecord = await store.getRecord(id: id)
+        XCTAssertNil(migratedRecord?.preSharedKeyHex)
+        let persistedJSONAfterRecovery = try XCTUnwrap(String(data: try kc.retrieve(forAccount: account), encoding: .utf8))
+        XCTAssertFalse(persistedJSONAfterRecovery.contains(syntheticPSKHex))
+    }
+
+    func testLegacyMigrationMismatchedExistingPSKBlocksOverwriteAndFailsClosed() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.legacy.mismatch"
+        let id = UUID()
+        let pskAccount = "\(account).psk.\(id.uuidString)"
+        let peer = makeSyntheticIdentity(displayName: "Mismatch Phone", deviceType: .iPhone)
+        let legacyPSKData = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let differentPSKData = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+
+        let peerJSON = try XCTUnwrap(String(data: try JSONEncoder().encode(peer), encoding: .utf8))
+        let legacyJSON = """
+        [
+          {
+            "id": "\(id.uuidString)",
+            "peer": \(peerJSON),
+            "pairedAt": 0,
+            "lastSeenAt": 0,
+            "isRevoked": false,
+            "authorizedCapabilities": ["lock_screen"],
+            "preSharedKeyHex": "\(legacyPSKData.hexString)"
+          }
+        ]
+        """
+        try kc.save(data: XCTUnwrap(legacyJSON.data(using: .utf8)), forAccount: account)
+        try kc.save(data: differentPSKData, forAccount: pskAccount)
+
+        let store = TrustStore(keychain: kc, storageAccount: account)
+
+        // Fails closed on mismatched PSK and preserves inline legacy copy
+        let retrieved = await store.retrievePreSharedKey(forPeerId: id)
+        XCTAssertNil(retrieved)
+        let loaded = await store.getRecord(id: id)
+        XCTAssertEqual(loaded?.preSharedKeyHex, legacyPSKData.hexString)
+
+        do {
+            try await store.updateLastSeen(id: id, date: Date())
+            XCTFail("Expected legacyPSKMismatch error")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .legacyPSKMismatch(id))
+        }
+        let persistedJSON = try XCTUnwrap(String(data: try kc.retrieve(forAccount: account), encoding: .utf8))
+        XCTAssertTrue(persistedJSON.contains(legacyPSKData.hexString))
+    }
+
+    func testRetrievePreSharedKeyRejectsMissingRevokedRemovedAndDuplicateOrphanedPSKs() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.stale.psk"
+        let store = TrustStore(keychain: kc, storageAccount: account)
+
+        // 1. Missing TrustRecord with an existing PSK Keychain item
+        let orphanId = UUID()
+        let orphanPSK = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        try kc.save(data: orphanPSK, forAccount: "\(account).psk.\(orphanId.uuidString)")
+        let orphanResult = await store.retrievePreSharedKey(forPeerId: orphanId)
+        XCTAssertNil(orphanResult)
+
+        // 2. Removed record where PSK deletion fails
+        let keyHex = P256.Signing.PrivateKey().publicKey.rawRepresentation.hexString
+        let removedId = UUID()
+        let removedPSK = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+        let rec = TrustRecord(
+            id: removedId,
+            peer: makeSyntheticIdentity(displayName: "Phone", deviceType: .iPhone, publicKeyHex: keyHex),
+            preSharedKeyHex: removedPSK
+        )
+        try await store.addOrUpdate(rec)
+        kc.failOnDeleteAccount = "\(account).psk.\(removedId.uuidString)"
+        try await store.remove(id: removedId)
+        XCTAssertTrue(kc.contains(account: "\(account).psk.\(removedId.uuidString)"))
+        let removedResult = await store.retrievePreSharedKey(forPeerId: removedId)
+        XCTAssertNil(removedResult)
+        kc.failOnDeleteAccount = nil
+
+        // 3. Duplicate identity cleanup where old PSK deletion fails
+        let oldId = UUID()
+        let newId = UUID()
+        let oldPSK = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+        let newPSKData = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        try await store.addOrUpdate(TrustRecord(
+            id: oldId,
+            peer: makeSyntheticIdentity(displayName: "Phone Old", deviceType: .iPhone, publicKeyHex: keyHex),
+            preSharedKeyHex: oldPSK
+        ))
+        kc.failOnDeleteAccount = "\(account).psk.\(oldId.uuidString)"
+        try await store.addOrUpdate(TrustRecord(
+            id: newId,
+            peer: makeSyntheticIdentity(displayName: "Phone New", deviceType: .iPhone, publicKeyHex: keyHex.uppercased()),
+            preSharedKeyHex: newPSKData.hexString
+        ))
+        XCTAssertTrue(kc.contains(account: "\(account).psk.\(oldId.uuidString)"))
+        let oldResult = await store.retrievePreSharedKey(forPeerId: oldId)
+        let newResult = await store.retrievePreSharedKey(forPeerId: newId)
+        XCTAssertNil(oldResult)
+        XCTAssertEqual(newResult?.withUnsafeBytes { Data($0) }, newPSKData)
+
+        // 4. Revoked TrustRecord
+        kc.failOnDeleteAccount = nil
+        try await store.revoke(id: newId)
+        let revokedResult = await store.retrievePreSharedKey(forPeerId: newId)
+        XCTAssertNil(revokedResult)
+    }
+
+    func testAddOrUpdateFailureRollsBackBothRecordsAndKeychainPSK() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.atomic.addorupdate"
+        let store = TrustStore(keychain: kc, storageAccount: account)
+
+        let keyHex = P256.Signing.PrivateKey().publicKey.rawRepresentation.hexString
+        let peer = makeSyntheticIdentity(displayName: "Phone", deviceType: .iPhone, publicKeyHex: keyHex)
+        let id = UUID()
+        let psk1Data = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let psk2Data = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+
+        try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk1Data.hexString))
+
+        // Case 1: Updating existing record with new PSK fails on metadata save -> restores psk1Data
+        kc.failOnSaveAccount = account
+        do {
+            try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk2Data.hexString))
+            XCTFail("Expected simulated write failure")
+        } catch {
+            // Expected rollback
+        }
+        let restoredPSK = await store.retrievePreSharedKey(forPeerId: id)
+        XCTAssertEqual(restoredPSK?.withUnsafeBytes { Data($0) }, psk1Data)
+
+        // Case 2: Adding new record fails on metadata save -> deletes orphaned new PSK
+        let newId = UUID()
+        do {
+            try await store.addOrUpdate(TrustRecord(
+                id: newId,
+                peer: makeSyntheticIdentity(displayName: "New Phone", deviceType: .iPhone),
+                preSharedKeyHex: psk2Data.hexString
+            ))
+            XCTFail("Expected simulated write failure")
+        } catch {
+            // Expected rollback
+        }
+        XCTAssertFalse(kc.contains(account: "\(account).psk.\(newId.uuidString)"))
+        let missingNew = await store.getRecord(id: newId)
+        XCTAssertNil(missingNew)
+    }
 }

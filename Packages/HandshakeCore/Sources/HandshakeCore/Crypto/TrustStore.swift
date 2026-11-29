@@ -6,9 +6,25 @@ import CryptoKit
 /// survive application restarts without cloud dependence.
 public actor TrustStore {
 
+    public enum TrustStoreError: Error, LocalizedError, Equatable {
+        case legacyMigrationFailed(UUID)
+        case legacyPSKMismatch(UUID)
+
+        public var errorDescription: String? {
+            switch self {
+            case .legacyMigrationFailed(let id):
+                return "Failed to migrate legacy PSK for trust record \(id.uuidString) into dedicated Keychain storage."
+            case .legacyPSKMismatch(let id):
+                return "Legacy inline PSK for trust record \(id.uuidString) does not match existing Keychain PSK data."
+            }
+        }
+    }
+
     private let keychain: any KeychainStoring
     private let storageAccount: String
     private var records: [UUID: TrustRecord] = [:]
+    private var failedMigrationRecordIds: Set<UUID> = []
+    private var mismatchedLegacyRecordIds: Set<UUID> = []
 
     public init(
         keychain: any KeychainStoring = KeychainManager.shared,
@@ -16,7 +32,10 @@ public actor TrustStore {
     ) {
         self.keychain = keychain
         self.storageAccount = storageAccount
-        self.records = Self.loadFromKeychain(keychain: keychain, account: storageAccount)
+        let loaded = Self.loadFromKeychain(keychain: keychain, account: storageAccount)
+        self.records = loaded.records
+        self.failedMigrationRecordIds = loaded.failedMigrationRecordIds
+        self.mismatchedLegacyRecordIds = loaded.mismatchedLegacyRecordIds
     }
 
     // MARK: - Normalization & Persistence Helpers
@@ -25,27 +44,76 @@ public actor TrustStore {
         publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    private static func loadFromKeychain(keychain: any KeychainStoring, account: String) -> [UUID: TrustRecord] {
+    private struct LoadedState {
+        var records: [UUID: TrustRecord]
+        var failedMigrationRecordIds: Set<UUID>
+        var mismatchedLegacyRecordIds: Set<UUID>
+    }
+
+    private static func loadFromKeychain(keychain: any KeychainStoring, account: String) -> LoadedState {
         guard let data = try? keychain.retrieve(forAccount: account),
               let decoded = try? JSONDecoder().decode([TrustRecord].self, from: data) else {
-            return [:]
+            return LoadedState(records: [:], failedMigrationRecordIds: [], mismatchedLegacyRecordIds: [])
         }
         var dict: [UUID: TrustRecord] = [:]
+        var failedIds: Set<UUID> = []
+        var mismatchedIds: Set<UUID> = []
+
         for var record in decoded {
-            // Ensure in-memory records never retain legacy inline PSK after migration.
             if let hex = record.preSharedKeyHex, let pskData = Data(hexString: hex), pskData.count == 32 {
                 let pskAccount = "\(account).psk.\(record.id.uuidString)"
-                if !keychain.contains(account: pskAccount) {
-                    try? keychain.save(data: pskData, forAccount: pskAccount)
+                if let existingPSK = try? keychain.retrieve(forAccount: pskAccount) {
+                    if existingPSK.count == 32 && existingPSK == pskData {
+                        // Already migrated consistently; safe to clear inline copy in memory.
+                        record.preSharedKeyHex = nil
+                    } else {
+                        // Corrupted length or mismatch with legacy PSK: retain inline copy, block overwrite, fail closed.
+                        mismatchedIds.insert(record.id)
+                    }
+                } else {
+                    do {
+                        try keychain.save(data: pskData, forAccount: pskAccount)
+                        record.preSharedKeyHex = nil
+                    } catch {
+                        // Migration failed: retain inline copy in memory and prevent overwriting storageAccount.
+                        failedIds.insert(record.id)
+                    }
                 }
-                record.preSharedKeyHex = nil
             }
             dict[record.id] = record
         }
-        return dict
+        return LoadedState(
+            records: dict,
+            failedMigrationRecordIds: failedIds,
+            mismatchedLegacyRecordIds: mismatchedIds
+        )
+    }
+
+    private func retryPendingLegacyMigrations() throws {
+        if let mismatchId = mismatchedLegacyRecordIds.first(where: { records[$0] != nil }) {
+            throw TrustStoreError.legacyPSKMismatch(mismatchId)
+        }
+        for id in Array(failedMigrationRecordIds) {
+            guard var record = records[id],
+                  let hex = record.preSharedKeyHex,
+                  let pskData = Data(hexString: hex),
+                  pskData.count == 32 else {
+                failedMigrationRecordIds.remove(id)
+                continue
+            }
+            do {
+                try keychain.save(data: pskData, forAccount: pskAccount(forPeerId: id))
+                record.preSharedKeyHex = nil
+                records[id] = record
+                failedMigrationRecordIds.remove(id)
+            } catch {
+                throw TrustStoreError.legacyMigrationFailed(id)
+            }
+        }
     }
 
     private func saveToKeychain() throws {
+        try retryPendingLegacyMigrations()
         let array = records.values.sorted {
             if $0.pairedAt != $1.pairedAt { return $0.pairedAt < $1.pairedAt }
             return $0.id.uuidString < $1.id.uuidString
@@ -67,15 +135,23 @@ public actor TrustStore {
     }
 
     /// Retrieves the pairwise master secret from Keychain storage.
+    /// Returns nil if the TrustRecord does not exist, is revoked, or has a mismatched legacy PSK.
     public func retrievePreSharedKey(forPeerId id: UUID) -> SymmetricKey? {
-        if let record = records[id], record.isRevoked {
+        guard let record = records[id], !record.isRevoked else {
+            return nil
+        }
+        guard !mismatchedLegacyRecordIds.contains(id) else {
+            return nil
+        }
+        let targetKey = Self.normalizedKey(record.peer.publicKeyHex)
+        if records.values.contains(where: { Self.normalizedKey($0.peer.publicKeyHex) == targetKey && $0.isRevoked }) {
             return nil
         }
         if let keyData = try? keychain.retrieve(forAccount: pskAccount(forPeerId: id)), keyData.count == 32 {
             return SymmetricKey(data: keyData)
         }
-        // Legacy fallback if migrated record had it
-        if let record = records[id], let hex = record.preSharedKeyHex, let data = Data(hexString: hex), data.count == 32 {
+        // Legacy fallback only when migration has not yet succeeded and no mismatch exists
+        if let hex = record.preSharedKeyHex, let data = Data(hexString: hex), data.count == 32 {
             return SymmetricKey(data: data)
         }
         return nil
@@ -98,12 +174,23 @@ public actor TrustStore {
     /// deduplicating any prior records sharing the same normalized public key.
     public func addOrUpdate(_ record: TrustRecord) throws {
         let previousRecords = records
+        let previousFailedIds = failedMigrationRecordIds
+        let previousMismatchedIds = mismatchedLegacyRecordIds
         let targetKey = Self.normalizedKey(record.peer.publicKeyHex)
 
         var sanitized = record
         sanitized.preSharedKeyHex = nil
 
+        let newPSKData: Data?
         if let pskHex = record.preSharedKeyHex, let pskData = Data(hexString: pskHex), pskData.count == 32 {
+            newPSKData = pskData
+        } else {
+            newPSKData = nil
+        }
+
+        let priorPSKData = newPSKData != nil ? (try? keychain.retrieve(forAccount: pskAccount(forPeerId: record.id))) : nil
+
+        if let pskData = newPSKData {
             try savePreSharedKey(SymmetricKey(data: pskData), forPeerId: record.id)
         }
 
@@ -113,13 +200,26 @@ public actor TrustStore {
 
         for oldId in supersededIds {
             records.removeValue(forKey: oldId)
+            failedMigrationRecordIds.remove(oldId)
+            mismatchedLegacyRecordIds.remove(oldId)
         }
+        failedMigrationRecordIds.remove(sanitized.id)
+        mismatchedLegacyRecordIds.remove(sanitized.id)
         records[sanitized.id] = sanitized
 
         do {
             try saveToKeychain()
         } catch {
             records = previousRecords
+            failedMigrationRecordIds = previousFailedIds
+            mismatchedLegacyRecordIds = previousMismatchedIds
+            if newPSKData != nil {
+                if let prior = priorPSKData {
+                    try? keychain.save(data: prior, forAccount: pskAccount(forPeerId: record.id))
+                } else {
+                    deletePreSharedKey(forPeerId: record.id)
+                }
+            }
             throw error
         }
 
@@ -163,6 +263,8 @@ public actor TrustStore {
     public func revoke(id: UUID) throws {
         guard let target = records[id] else { return }
         let previousRecords = records
+        let previousFailedIds = failedMigrationRecordIds
+        let previousMismatchedIds = mismatchedLegacyRecordIds
         let targetKey = Self.normalizedKey(target.peer.publicKeyHex)
 
         let matchingIds = records.values
@@ -172,14 +274,19 @@ public actor TrustStore {
         for matchId in matchingIds {
             if var rec = records[matchId] {
                 rec.revoke()
+                rec.preSharedKeyHex = nil
                 records[matchId] = rec
             }
+            failedMigrationRecordIds.remove(matchId)
+            mismatchedLegacyRecordIds.remove(matchId)
         }
 
         do {
             try saveToKeychain()
         } catch {
             records = previousRecords
+            failedMigrationRecordIds = previousFailedIds
+            mismatchedLegacyRecordIds = previousMismatchedIds
             throw error
         }
 
@@ -191,6 +298,8 @@ public actor TrustStore {
     /// Completely removes a device record (and any duplicate records for its key) from the trust store.
     public func remove(id: UUID) throws {
         let previousRecords = records
+        let previousFailedIds = failedMigrationRecordIds
+        let previousMismatchedIds = mismatchedLegacyRecordIds
         let matchingIds: [UUID]
         if let target = records[id] {
             let targetKey = Self.normalizedKey(target.peer.publicKeyHex)
@@ -203,12 +312,16 @@ public actor TrustStore {
 
         for matchId in matchingIds {
             records.removeValue(forKey: matchId)
+            failedMigrationRecordIds.remove(matchId)
+            mismatchedLegacyRecordIds.remove(matchId)
         }
 
         do {
             try saveToKeychain()
         } catch {
             records = previousRecords
+            failedMigrationRecordIds = previousFailedIds
+            mismatchedLegacyRecordIds = previousMismatchedIds
             throw error
         }
 
@@ -239,12 +352,18 @@ public actor TrustStore {
     /// Removes all records (e.g. for factory reset or test isolation).
     public func removeAll() throws {
         let previousRecords = records
+        let previousFailedIds = failedMigrationRecordIds
+        let previousMismatchedIds = mismatchedLegacyRecordIds
         let allIds = Array(records.keys)
         records.removeAll()
+        failedMigrationRecordIds.removeAll()
+        mismatchedLegacyRecordIds.removeAll()
         do {
             try keychain.delete(account: storageAccount)
         } catch {
             records = previousRecords
+            failedMigrationRecordIds = previousFailedIds
+            mismatchedLegacyRecordIds = previousMismatchedIds
             throw error
         }
         for id in allIds {
