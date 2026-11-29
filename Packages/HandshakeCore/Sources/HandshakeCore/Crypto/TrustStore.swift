@@ -10,6 +10,8 @@ public actor TrustStore {
         case legacyMigrationFailed(UUID)
         case legacyPSKMismatch(UUID)
         case rollbackFailed(UUID)
+        case storageRetrievalFailed
+        case storageCorrupted
 
         public var errorDescription: String? {
             switch self {
@@ -19,6 +21,10 @@ public actor TrustStore {
                 return "Legacy inline PSK for trust record \(id.uuidString) does not match existing Keychain PSK data."
             case .rollbackFailed(let id):
                 return "Persistence failed and Keychain PSK rollback failed for trust record \(id.uuidString)."
+            case .storageRetrievalFailed:
+                return "Failed to retrieve trust store metadata from Keychain."
+            case .storageCorrupted:
+                return "Stored trust store metadata in Keychain is corrupted and cannot be decoded."
             }
         }
     }
@@ -29,6 +35,7 @@ public actor TrustStore {
     private var failedMigrationRecordIds: Set<UUID> = []
     private var mismatchedLegacyRecordIds: Set<UUID> = []
     private var failedRollbackRecordIds: Set<UUID> = []
+    private var initialLoadError: TrustStoreError?
 
     public init(
         keychain: any KeychainStoring = KeychainManager.shared,
@@ -40,6 +47,7 @@ public actor TrustStore {
         self.records = loaded.records
         self.failedMigrationRecordIds = loaded.failedMigrationRecordIds
         self.mismatchedLegacyRecordIds = loaded.mismatchedLegacyRecordIds
+        self.initialLoadError = loaded.loadError
     }
 
     // MARK: - Normalization & Persistence Helpers
@@ -52,6 +60,7 @@ public actor TrustStore {
         var records: [UUID: TrustRecord]
         var failedMigrationRecordIds: Set<UUID>
         var mismatchedLegacyRecordIds: Set<UUID>
+        var loadError: TrustStoreError?
     }
 
     private enum MigrationOutcome {
@@ -84,10 +93,22 @@ public actor TrustStore {
     }
 
     private static func loadFromKeychain(keychain: any KeychainStoring, account: String) -> LoadedState {
-        guard let data = try? keychain.retrieve(forAccount: account),
-              let decoded = try? JSONDecoder().decode([TrustRecord].self, from: data) else {
-            return LoadedState(records: [:], failedMigrationRecordIds: [], mismatchedLegacyRecordIds: [])
+        let data: Data
+        do {
+            data = try keychain.retrieve(forAccount: account)
+        } catch KeychainManager.KeychainError.itemNotFound {
+            return LoadedState(records: [:], failedMigrationRecordIds: [], mismatchedLegacyRecordIds: [], loadError: nil)
+        } catch {
+            return LoadedState(records: [:], failedMigrationRecordIds: [], mismatchedLegacyRecordIds: [], loadError: .storageRetrievalFailed)
         }
+
+        let decoded: [TrustRecord]
+        do {
+            decoded = try JSONDecoder().decode([TrustRecord].self, from: data)
+        } catch {
+            return LoadedState(records: [:], failedMigrationRecordIds: [], mismatchedLegacyRecordIds: [], loadError: .storageCorrupted)
+        }
+
         var dict: [UUID: TrustRecord] = [:]
         var failedIds: Set<UUID> = []
         var mismatchedIds: Set<UUID> = []
@@ -109,8 +130,29 @@ public actor TrustStore {
         return LoadedState(
             records: dict,
             failedMigrationRecordIds: failedIds,
-            mismatchedLegacyRecordIds: mismatchedIds
+            mismatchedLegacyRecordIds: mismatchedIds,
+            loadError: nil
         )
+    }
+
+    private func ensureStoreLoaded() throws {
+        guard let loadError = initialLoadError else { return }
+        switch loadError {
+        case .storageCorrupted:
+            throw TrustStoreError.storageCorrupted
+        case .storageRetrievalFailed:
+            let reloaded = Self.loadFromKeychain(keychain: keychain, account: storageAccount)
+            if let err = reloaded.loadError {
+                self.initialLoadError = err
+                throw err
+            }
+            self.records = reloaded.records
+            self.failedMigrationRecordIds = reloaded.failedMigrationRecordIds
+            self.mismatchedLegacyRecordIds = reloaded.mismatchedLegacyRecordIds
+            self.initialLoadError = nil
+        default:
+            throw loadError
+        }
     }
 
     private func retryPendingLegacyMigrations() throws {
@@ -145,6 +187,7 @@ public actor TrustStore {
     }
 
     private func saveToKeychain() throws {
+        try ensureStoreLoaded()
         try retryPendingLegacyMigrations()
         let array = records.values.sorted {
             if $0.pairedAt != $1.pairedAt { return $0.pairedAt < $1.pairedAt }
@@ -211,9 +254,11 @@ public actor TrustStore {
     /// Stores a new trusted device record or updates an existing one,
     /// deduplicating any prior records sharing the same normalized public key.
     public func addOrUpdate(_ record: TrustRecord) throws {
+        try ensureStoreLoaded()
         let previousRecords = records
         let previousFailedIds = failedMigrationRecordIds
         let previousMismatchedIds = mismatchedLegacyRecordIds
+        let previousFailedRollbackIds = failedRollbackRecordIds
         let targetKey = Self.normalizedKey(record.peer.publicKeyHex)
 
         var sanitized = record
@@ -264,6 +309,7 @@ public actor TrustStore {
             records = previousRecords
             failedMigrationRecordIds = previousFailedIds
             mismatchedLegacyRecordIds = previousMismatchedIds
+            failedRollbackRecordIds = previousFailedRollbackIds
             if newPSKData != nil {
                 do {
                     if let prior = priorPSKData {
@@ -317,10 +363,12 @@ public actor TrustStore {
     /// Marks the trusted device and all duplicate records sharing its public key as revoked,
     /// preventing future command authorization and deleting all associated PSKs.
     public func revoke(id: UUID) throws {
+        try ensureStoreLoaded()
         guard let target = records[id] else { return }
         let previousRecords = records
         let previousFailedIds = failedMigrationRecordIds
         let previousMismatchedIds = mismatchedLegacyRecordIds
+        let previousFailedRollbackIds = failedRollbackRecordIds
         let targetKey = Self.normalizedKey(target.peer.publicKeyHex)
 
         let matchingIds = records.values
@@ -335,6 +383,7 @@ public actor TrustStore {
             }
             failedMigrationRecordIds.remove(matchId)
             mismatchedLegacyRecordIds.remove(matchId)
+            failedRollbackRecordIds.remove(matchId)
         }
 
         do {
@@ -343,6 +392,7 @@ public actor TrustStore {
             records = previousRecords
             failedMigrationRecordIds = previousFailedIds
             mismatchedLegacyRecordIds = previousMismatchedIds
+            failedRollbackRecordIds = previousFailedRollbackIds
             throw error
         }
 
@@ -353,9 +403,11 @@ public actor TrustStore {
 
     /// Completely removes a device record (and any duplicate records for its key) from the trust store.
     public func remove(id: UUID) throws {
+        try ensureStoreLoaded()
         let previousRecords = records
         let previousFailedIds = failedMigrationRecordIds
         let previousMismatchedIds = mismatchedLegacyRecordIds
+        let previousFailedRollbackIds = failedRollbackRecordIds
         let matchingIds: [UUID]
         if let target = records[id] {
             let targetKey = Self.normalizedKey(target.peer.publicKeyHex)
@@ -370,6 +422,7 @@ public actor TrustStore {
             records.removeValue(forKey: matchId)
             failedMigrationRecordIds.remove(matchId)
             mismatchedLegacyRecordIds.remove(matchId)
+            failedRollbackRecordIds.remove(matchId)
         }
 
         do {
@@ -378,6 +431,7 @@ public actor TrustStore {
             records = previousRecords
             failedMigrationRecordIds = previousFailedIds
             mismatchedLegacyRecordIds = previousMismatchedIds
+            failedRollbackRecordIds = previousFailedRollbackIds
             throw error
         }
 
@@ -388,6 +442,7 @@ public actor TrustStore {
 
     /// Updates the last seen timestamp of an active peer connection.
     public func updateLastSeen(id: UUID, date: Date = Date()) throws {
+        try ensureStoreLoaded()
         guard var record = records[id] else { return }
         let previousRecords = records
         record.lastSeenAt = date
@@ -407,19 +462,23 @@ public actor TrustStore {
 
     /// Removes all records (e.g. for factory reset or test isolation).
     public func removeAll() throws {
+        try ensureStoreLoaded()
         let previousRecords = records
         let previousFailedIds = failedMigrationRecordIds
         let previousMismatchedIds = mismatchedLegacyRecordIds
+        let previousFailedRollbackIds = failedRollbackRecordIds
         let allIds = Array(records.keys)
         records.removeAll()
         failedMigrationRecordIds.removeAll()
         mismatchedLegacyRecordIds.removeAll()
+        failedRollbackRecordIds.removeAll()
         do {
             try keychain.delete(account: storageAccount)
         } catch {
             records = previousRecords
             failedMigrationRecordIds = previousFailedIds
             mismatchedLegacyRecordIds = previousMismatchedIds
+            failedRollbackRecordIds = previousFailedRollbackIds
             throw error
         }
         for id in allIds {

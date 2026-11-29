@@ -1100,4 +1100,117 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
         let blockedPSK2 = await store2.retrievePreSharedKey(forPeerId: id2)
         XCTAssertNil(blockedPSK2)
     }
+
+    // MARK: - G. Initial Storage Load Failure & Rollback Quarantine Tests
+
+    func testInaccessibleStorageBlocksOverwriteAndRecoversSafely() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.storage.inaccessible"
+        let existingPeer = makeSyntheticIdentity(displayName: "Existing Mac", deviceType: .mac)
+        let existingId = UUID()
+        let existingPSK = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        try kc.save(data: existingPSK, forAccount: "\(account).psk.\(existingId.uuidString)")
+        let existingRecord = TrustRecord(id: existingId, peer: existingPeer, authorizedCapabilities: [.ping])
+        let originalData = try JSONEncoder().encode([existingRecord])
+        try kc.save(data: originalData, forAccount: account)
+
+        // Simulate Keychain temporarily locked/inaccessible on TrustStore init
+        kc.failOnRetrieveAccount = account
+        let store = TrustStore(keychain: kc, storageAccount: account)
+
+        // Mutations must fail and NEVER overwrite existing stored records
+        let newPeer = makeSyntheticIdentity(displayName: "New iPhone", deviceType: .iPhone)
+        let newRecord = TrustRecord(
+            id: UUID(),
+            peer: newPeer,
+            preSharedKeyHex: SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+        )
+        do {
+            try await store.addOrUpdate(newRecord)
+            XCTFail("Expected storageRetrievalFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .storageRetrievalFailed)
+        }
+
+        // Recover Keychain access: verify original stored data was not overwritten, then retry mutation
+        kc.failOnRetrieveAccount = nil
+        XCTAssertEqual(try kc.retrieve(forAccount: account), originalData)
+        try await store.addOrUpdate(newRecord)
+
+        let all = await store.allRecords()
+        XCTAssertEqual(all.count, 2)
+        let existingTrusted = await store.isDeviceTrusted(publicKeyHex: existingPeer.publicKeyHex)
+        let newTrusted = await store.isDeviceTrusted(publicKeyHex: newPeer.publicKeyHex)
+        XCTAssertTrue(existingTrusted)
+        XCTAssertTrue(newTrusted)
+    }
+
+    func testCorruptedStorageBlocksMutationsAndPreservesStoredData() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.storage.corrupted"
+        let corruptedBytes = Data("not-valid-truststore-json{{{".utf8)
+        try kc.save(data: corruptedBytes, forAccount: account)
+
+        let store = TrustStore(keychain: kc, storageAccount: account)
+        let allOnLoad = await store.allRecords()
+        XCTAssertTrue(allOnLoad.isEmpty)
+
+        let candidate = TrustRecord(
+            id: UUID(),
+            peer: makeSyntheticIdentity(displayName: "Phone", deviceType: .iPhone),
+            preSharedKeyHex: SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+        )
+        for op: () async throws -> Void in [
+            { try await store.addOrUpdate(candidate) },
+            { try await store.remove(id: candidate.id) },
+            { try await store.revoke(id: candidate.id) },
+            { try await store.removeAll() }
+        ] {
+            do {
+                try await op()
+                XCTFail("Expected storageCorrupted")
+            } catch let err as TrustStore.TrustStoreError {
+                XCTAssertEqual(err, .storageCorrupted)
+            }
+        }
+        XCTAssertEqual(try kc.retrieve(forAccount: account), corruptedBytes)
+    }
+
+    func testQuarantinedRecordPreservesQuarantineAfterFailedUpdate() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.quarantine.preserved"
+        let store = TrustStore(keychain: kc, storageAccount: account)
+        let peer = makeSyntheticIdentity(displayName: "Phone", deviceType: .iPhone)
+        let id = UUID()
+        let pskAccount = "\(account).psk.\(id.uuidString)"
+        let psk1 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let psk2 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+
+        try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk1.hexString))
+
+        // Force rollback failure to quarantine id
+        kc.failOnSaveAccount = account
+        kc.failOnUpdateAttempt[pskAccount] = 2
+        do {
+            try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk2.hexString))
+            XCTFail("Expected rollbackFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .rollbackFailed(id))
+        }
+        kc.failOnUpdateAttempt.removeAll()
+        let quarantinedPSK = await store.retrievePreSharedKey(forPeerId: id)
+        XCTAssertNil(quarantinedPSK)
+
+        // Subsequent failed update (with nil PSK) must preserve quarantine rather than clearing failedRollbackRecordIds
+        do {
+            try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: nil))
+            XCTFail("Expected simulatedWriteFailure")
+        } catch {
+            // Expected save failure
+        }
+        kc.failOnSaveAccount = nil
+
+        let stillQuarantined = await store.retrievePreSharedKey(forPeerId: id)
+        XCTAssertNil(stillQuarantined)
+    }
 }
