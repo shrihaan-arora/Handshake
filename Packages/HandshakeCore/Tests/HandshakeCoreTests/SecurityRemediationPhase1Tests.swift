@@ -1,16 +1,32 @@
 import XCTest
 import CryptoKit
+import Network
 @testable import HandshakeCore
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int = 0
+    func increment() { lock.lock(); value += 1; lock.unlock() }
+    func get() -> Int { lock.lock(); defer { lock.unlock() }; return value }
+}
 
 private final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable {
     enum MockError: Error {
         case simulatedWriteFailure
+        case simulatedUpdateFailure
+        case simulatedAddFailure
+        case simulatedRetrieveFailure
         case simulatedDeleteFailure
     }
 
     private let lock = NSLock()
     private var storage: [String: Data] = [:]
+    private var updateAttempts: [String: Int] = [:]
     var failOnSaveAccount: String?
+    var failOnUpdateAccount: String?
+    var failOnUpdateAttempt: [String: Int] = [:]
+    var failOnAddAccount: String?
+    var failOnRetrieveAccount: String?
     var failOnDeleteAccount: String?
 
     func save(data: Data, forAccount account: String) throws {
@@ -19,12 +35,28 @@ private final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable 
         if failOnSaveAccount == account {
             throw MockError.simulatedWriteFailure
         }
-        storage[account] = data
+        // Model real KeychainManager.save: SecItemUpdate if present, else SecItemAdd
+        if storage[account] != nil {
+            let attempt = (updateAttempts[account] ?? 0) + 1
+            updateAttempts[account] = attempt
+            if failOnUpdateAccount == account || failOnUpdateAttempt[account] == attempt {
+                throw MockError.simulatedUpdateFailure
+            }
+            storage[account] = data
+        } else {
+            if failOnAddAccount == account {
+                throw MockError.simulatedAddFailure
+            }
+            storage[account] = data
+        }
     }
 
     func retrieve(forAccount account: String) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
+        if failOnRetrieveAccount == account {
+            throw MockError.simulatedRetrieveFailure
+        }
         guard let data = storage[account] else {
             throw KeychainManager.KeychainError.itemNotFound
         }
@@ -615,5 +647,283 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
         XCTAssertFalse(kc.contains(account: "\(account).psk.\(newId.uuidString)"))
         let missingNew = await store.getRecord(id: newId)
         XCTAssertNil(missingNew)
+    }
+
+    // MARK: - E. Final Review Regression Tests (Keychain Atomicity & Fail-Closed Direct Path)
+
+    func testKeychainSaveUpdateFailurePreservesExistingPSK() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.update.preserve"
+        let store = TrustStore(keychain: kc, storageAccount: account)
+        let id = UUID()
+        let pskAccount = "\(account).psk.\(id.uuidString)"
+        let peer = makeSyntheticIdentity(displayName: "Phone", deviceType: .iPhone)
+        let psk1Data = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let psk2Data = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+
+        try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk1Data.hexString))
+
+        // Simulate SecItemUpdate failure on existing item: must NOT delete psk1Data
+        kc.failOnUpdateAccount = pskAccount
+        do {
+            try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk2Data.hexString))
+            XCTFail("Expected simulatedUpdateFailure")
+        } catch {
+            // Expected
+        }
+        kc.failOnUpdateAccount = nil
+
+        let preserved = await store.retrievePreSharedKey(forPeerId: id)
+        XCTAssertEqual(preserved?.withUnsafeBytes { Data($0) }, psk1Data)
+    }
+
+    func testAddOrUpdateRetrievalFailureAndNewPSKInsertionFailureAndRollbackFailure() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.atomicity.errors"
+        let store = TrustStore(keychain: kc, storageAccount: account)
+        let peer = makeSyntheticIdentity(displayName: "Phone", deviceType: .iPhone)
+        let id = UUID()
+        let pskAccount = "\(account).psk.\(id.uuidString)"
+        let psk1Data = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let psk2Data = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+
+        // 1. New PSK insertion (SecItemAdd) failure -> no record added
+        kc.failOnAddAccount = pskAccount
+        do {
+            try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk1Data.hexString))
+            XCTFail("Expected simulatedAddFailure")
+        } catch {
+            // Expected
+        }
+        kc.failOnAddAccount = nil
+        let recordAfterAddFail = await store.getRecord(id: id)
+        XCTAssertNil(recordAfterAddFail)
+
+        // Seed valid record
+        try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk1Data.hexString))
+
+        // 2. Non-itemNotFound retrieval failure -> aborts before mutating Keychain or records
+        kc.failOnRetrieveAccount = pskAccount
+        do {
+            try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk2Data.hexString))
+            XCTFail("Expected simulatedRetrieveFailure")
+        } catch {
+            // Expected
+        }
+        kc.failOnRetrieveAccount = nil
+        let pskAfterRetrieveFail = await store.retrievePreSharedKey(forPeerId: id)
+        XCTAssertEqual(pskAfterRetrieveFail?.withUnsafeBytes { Data($0) }, psk1Data)
+
+        // 3. Metadata save failure + PSK rollback failure -> throws rollbackFailed and fails closed
+        // Previous updates to pskAccount: 0 (initial was add); next forward update is attempt 1, rollback update is attempt 2.
+        kc.failOnSaveAccount = account
+        kc.failOnUpdateAttempt[pskAccount] = 2
+        do {
+            try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk2Data.hexString))
+            XCTFail("Expected rollbackFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .rollbackFailed(id))
+        }
+        kc.failOnSaveAccount = nil
+        kc.failOnUpdateAttempt.removeAll()
+
+        let pskAfterRollbackFail = await store.retrievePreSharedKey(forPeerId: id)
+        XCTAssertNil(pskAfterRollbackFail)
+    }
+
+    func testHandshakeServerDirectEnvelopeFailsClosedOnMissingAndMismatchedPSK() async throws {
+        let hostKC = InMemoryKeychainStore()
+        let clientKC = InMemoryKeychainStore()
+        let hostIdentity = try CryptoIdentity.createNew(
+            label: "server.host",
+            displayName: "Server Mac",
+            deviceType: .mac,
+            modelIdentifier: "Mac15,3",
+            systemVersion: "15.0",
+            preferSecureEnclave: false,
+            keychain: hostKC
+        )
+        let clientIdentity = try CryptoIdentity.createNew(
+            label: "server.client",
+            displayName: "Server iPhone",
+            deviceType: .iPhone,
+            modelIdentifier: "iPhone16,1",
+            systemVersion: "18.0",
+            preferSecureEnclave: false,
+            keychain: clientKC
+        )
+
+        // Case 1: Missing PSK on host (client tries SHA256(publicKey) fallback via preSharedKeyHex: nil)
+        let missingAccount = "test.server.missing.psk"
+        let missingStore = TrustStore(keychain: hostKC, storageAccount: missingAccount)
+        try await missingStore.addOrUpdate(TrustRecord(
+            id: UUID(),
+            peer: clientIdentity.identity,
+            isRevoked: false,
+            authorizedCapabilities: [.lockScreen, .ping]
+        ))
+
+        let port1: UInt16 = 5911
+        let executedOnMissing = LockedCounter()
+        let server1 = HandshakeServer(
+            port: port1,
+            serviceType: "_hs-test1._tcp",
+            hostIdentity: hostIdentity,
+            trustStore: missingStore
+        ) { _, _ in
+            executedOnMissing.increment()
+            return .executed
+        }
+        try await server1.start()
+        defer { Task { await server1.stop() } }
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let client1 = HandshakeClient(clientIdentity: clientIdentity)
+        let endpoint1 = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port1)!)
+        do {
+            _ = try await client1.sendCommand(
+                .ping,
+                to: endpoint1,
+                trustedHostPublicKeyHex: hostIdentity.identity.publicKeyHex,
+                preSharedKeyHex: nil,
+                useFreshSession: false
+            )
+            XCTFail("Expected missing PSK direct command to be rejected")
+        } catch {
+            // Expected rejection
+        }
+        XCTAssertEqual(executedOnMissing.get(), 0)
+
+        // Case 2: Mismatched legacy PSK on host
+        let mismatchAccount = "test.server.mismatch.psk"
+        let mismatchId = UUID()
+        let legacyPSK = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let differentPSK = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let peerJSON = try XCTUnwrap(String(data: try JSONEncoder().encode(clientIdentity.identity), encoding: .utf8))
+        let legacyJSON = """
+        [
+          {
+            "id": "\(mismatchId.uuidString)",
+            "peer": \(peerJSON),
+            "pairedAt": 0,
+            "lastSeenAt": 0,
+            "isRevoked": false,
+            "authorizedCapabilities": ["ping"],
+            "preSharedKeyHex": "\(legacyPSK.hexString)"
+          }
+        ]
+        """
+        try hostKC.save(data: XCTUnwrap(legacyJSON.data(using: .utf8)), forAccount: mismatchAccount)
+        try hostKC.save(data: differentPSK, forAccount: "\(mismatchAccount).psk.\(mismatchId.uuidString)")
+        let mismatchStore = TrustStore(keychain: hostKC, storageAccount: mismatchAccount)
+
+        let port2: UInt16 = 5912
+        let executedOnMismatch = LockedCounter()
+        let server2 = HandshakeServer(
+            port: port2,
+            serviceType: "_hs-test2._tcp",
+            hostIdentity: hostIdentity,
+            trustStore: mismatchStore
+        ) { _, _ in
+            executedOnMismatch.increment()
+            return .executed
+        }
+        try await server2.start()
+        defer { Task { await server2.stop() } }
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let client2 = HandshakeClient(clientIdentity: clientIdentity)
+        let endpoint2 = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port2)!)
+        do {
+            _ = try await client2.sendCommand(
+                .ping,
+                to: endpoint2,
+                trustedHostPublicKeyHex: hostIdentity.identity.publicKeyHex,
+                preSharedKeyHex: legacyPSK.hexString,
+                useFreshSession: false
+            )
+            XCTFail("Expected mismatched legacy PSK command to be rejected")
+        } catch {
+            // Expected rejection
+        }
+        XCTAssertEqual(executedOnMismatch.get(), 0)
+    }
+
+    func testHandshakeServerAuthenticSessionWorksAndRevokedDeviceRejected() async throws {
+        let hostKC = InMemoryKeychainStore()
+        let clientKC = InMemoryKeychainStore()
+        let hostIdentity = try CryptoIdentity.createNew(
+            label: "auth.host",
+            displayName: "Auth Mac",
+            deviceType: .mac,
+            modelIdentifier: "Mac15,3",
+            systemVersion: "15.0",
+            preferSecureEnclave: false,
+            keychain: hostKC
+        )
+        let clientIdentity = try CryptoIdentity.createNew(
+            label: "auth.client",
+            displayName: "Auth iPhone",
+            deviceType: .iPhone,
+            modelIdentifier: "iPhone16,1",
+            systemVersion: "18.0",
+            preferSecureEnclave: false,
+            keychain: clientKC
+        )
+
+        let store = TrustStore(keychain: hostKC, storageAccount: "test.server.auth")
+        let sharedPSKHex = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+        let recordId = UUID()
+        try await store.addOrUpdate(TrustRecord(
+            id: recordId,
+            peer: clientIdentity.identity,
+            isRevoked: false,
+            authorizedCapabilities: [.ping],
+            preSharedKeyHex: sharedPSKHex
+        ))
+
+        let port: UInt16 = 5913
+        let execCount = LockedCounter()
+        let server = HandshakeServer(
+            port: port,
+            serviceType: "_hs-test3._tcp",
+            hostIdentity: hostIdentity,
+            trustStore: store
+        ) { _, _ in
+            execCount.increment()
+            return .executed
+        }
+        try await server.start()
+        defer { Task { await server.stop() } }
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let client = HandshakeClient(clientIdentity: clientIdentity)
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
+
+        let ack = try await client.sendCommand(
+            .ping,
+            to: endpoint,
+            trustedHostPublicKeyHex: hostIdentity.identity.publicKeyHex,
+            preSharedKeyHex: sharedPSKHex,
+            useFreshSession: true
+        )
+        XCTAssertEqual(ack.status, .executed)
+        XCTAssertEqual(execCount.get(), 1)
+
+        // Revoke and verify subsequent command is rejected
+        try await store.revoke(id: recordId)
+        do {
+            _ = try await client.sendCommand(
+                .ping,
+                to: endpoint,
+                trustedHostPublicKeyHex: hostIdentity.identity.publicKeyHex,
+                preSharedKeyHex: sharedPSKHex,
+                useFreshSession: true
+            )
+            XCTFail("Expected revoked device to be rejected")
+        } catch {
+            // Expected rejection
+        }
+        XCTAssertEqual(execCount.get(), 1)
     }
 }

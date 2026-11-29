@@ -572,13 +572,18 @@ public actor HandshakeServer {
                         sessionKey = session.clientToHostKey
                         expectedNonceSalt = session.clientToHostNonceSalt
                     } else {
-                        let masterPSK = await trustStore.retrievePreSharedKey(forPeerId: trustRecord.id)
-                        let pskHex = masterPSK?.withUnsafeBytes { Data($0).hexString } ?? trustRecord.preSharedKeyHex
-                        sessionKey = SecureChannel.resolveSessionKey(
-                            preSharedKeyHex: pskHex,
-                            fallbackPublicKeyHex: envelope.senderPublicKeyHex,
-                            role: .clientToHost
-                        )
+                        guard let masterPSK = await trustStore.retrievePreSharedKey(forPeerId: trustRecord.id) else {
+                            try await sendRejection(
+                                commandId: envelope.id,
+                                peerDeviceId: trustRecord.peer.id.uuidString,
+                                peerDeviceName: trustRecord.peer.displayName,
+                                commandType: "ENCRYPTED_COMMAND",
+                                reason: "Missing or inaccessible pairwise key. Establish an authenticated session or re-pair.",
+                                over: connection
+                            )
+                            break
+                        }
+                        sessionKey = SecureChannel.deriveDirectionalKey(from: masterPSK, role: .clientToHost)
                         expectedNonceSalt = nil
                     }
 

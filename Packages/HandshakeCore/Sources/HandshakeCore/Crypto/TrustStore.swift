@@ -9,6 +9,7 @@ public actor TrustStore {
     public enum TrustStoreError: Error, LocalizedError, Equatable {
         case legacyMigrationFailed(UUID)
         case legacyPSKMismatch(UUID)
+        case rollbackFailed(UUID)
 
         public var errorDescription: String? {
             switch self {
@@ -16,6 +17,8 @@ public actor TrustStore {
                 return "Failed to migrate legacy PSK for trust record \(id.uuidString) into dedicated Keychain storage."
             case .legacyPSKMismatch(let id):
                 return "Legacy inline PSK for trust record \(id.uuidString) does not match existing Keychain PSK data."
+            case .rollbackFailed(let id):
+                return "Persistence failed and Keychain PSK rollback failed for trust record \(id.uuidString)."
             }
         }
     }
@@ -25,6 +28,7 @@ public actor TrustStore {
     private var records: [UUID: TrustRecord] = [:]
     private var failedMigrationRecordIds: Set<UUID> = []
     private var mismatchedLegacyRecordIds: Set<UUID> = []
+    private var failedRollbackRecordIds: Set<UUID> = []
 
     public init(
         keychain: any KeychainStoring = KeychainManager.shared,
@@ -135,12 +139,13 @@ public actor TrustStore {
     }
 
     /// Retrieves the pairwise master secret from Keychain storage.
-    /// Returns nil if the TrustRecord does not exist, is revoked, or has a mismatched legacy PSK.
+    /// Returns nil if the TrustRecord does not exist, is revoked, or has a mismatched/inconsistent PSK.
     public func retrievePreSharedKey(forPeerId id: UUID) -> SymmetricKey? {
         guard let record = records[id], !record.isRevoked else {
             return nil
         }
-        guard !mismatchedLegacyRecordIds.contains(id) else {
+        guard !mismatchedLegacyRecordIds.contains(id),
+              !failedRollbackRecordIds.contains(id) else {
             return nil
         }
         let targetKey = Self.normalizedKey(record.peer.publicKeyHex)
@@ -188,7 +193,18 @@ public actor TrustStore {
             newPSKData = nil
         }
 
-        let priorPSKData = newPSKData != nil ? (try? keychain.retrieve(forAccount: pskAccount(forPeerId: record.id))) : nil
+        let priorPSKData: Data?
+        if newPSKData != nil {
+            do {
+                priorPSKData = try keychain.retrieve(forAccount: pskAccount(forPeerId: record.id))
+            } catch KeychainManager.KeychainError.itemNotFound {
+                priorPSKData = nil
+            } catch {
+                throw error
+            }
+        } else {
+            priorPSKData = nil
+        }
 
         if let pskData = newPSKData {
             try savePreSharedKey(SymmetricKey(data: pskData), forPeerId: record.id)
@@ -202,9 +218,11 @@ public actor TrustStore {
             records.removeValue(forKey: oldId)
             failedMigrationRecordIds.remove(oldId)
             mismatchedLegacyRecordIds.remove(oldId)
+            failedRollbackRecordIds.remove(oldId)
         }
         failedMigrationRecordIds.remove(sanitized.id)
         mismatchedLegacyRecordIds.remove(sanitized.id)
+        failedRollbackRecordIds.remove(sanitized.id)
         records[sanitized.id] = sanitized
 
         do {
@@ -214,10 +232,15 @@ public actor TrustStore {
             failedMigrationRecordIds = previousFailedIds
             mismatchedLegacyRecordIds = previousMismatchedIds
             if newPSKData != nil {
-                if let prior = priorPSKData {
-                    try? keychain.save(data: prior, forAccount: pskAccount(forPeerId: record.id))
-                } else {
-                    deletePreSharedKey(forPeerId: record.id)
+                do {
+                    if let prior = priorPSKData {
+                        try keychain.save(data: prior, forAccount: pskAccount(forPeerId: record.id))
+                    } else {
+                        try keychain.delete(account: pskAccount(forPeerId: record.id))
+                    }
+                } catch {
+                    failedRollbackRecordIds.insert(record.id)
+                    throw TrustStoreError.rollbackFailed(record.id)
                 }
             }
             throw error
