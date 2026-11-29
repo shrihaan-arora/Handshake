@@ -1,10 +1,18 @@
 import Foundation
 import Security
 
+/// Abstraction over Keychain storage to enable deterministic in-memory unit testing.
+public protocol KeychainStoring: Sendable {
+    func save(data: Data, forAccount account: String) throws
+    func retrieve(forAccount account: String) throws -> Data
+    func delete(account: String) throws
+    func contains(account: String) -> Bool
+}
+
 /// Secure, native Apple Keychain storage engine.
 /// Configured with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`
 /// to guarantee keys and tokens never leave the physical device via iCloud backups.
-public final class KeychainManager: Sendable {
+public final class KeychainManager: KeychainStoring, Sendable {
 
     public static let shared = KeychainManager()
 
