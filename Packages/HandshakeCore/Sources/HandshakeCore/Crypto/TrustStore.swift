@@ -54,6 +54,35 @@ public actor TrustStore {
         var mismatchedLegacyRecordIds: Set<UUID>
     }
 
+    private enum MigrationOutcome {
+        case migrated
+        case failed
+        case mismatched
+    }
+
+    private static func attemptLegacyPSKMigration(
+        pskData: Data,
+        pskAccount: String,
+        keychain: any KeychainStoring
+    ) -> MigrationOutcome {
+        do {
+            let existingPSK = try keychain.retrieve(forAccount: pskAccount)
+            if existingPSK.count == 32 && existingPSK == pskData {
+                return .migrated
+            }
+            return .mismatched
+        } catch KeychainManager.KeychainError.itemNotFound {
+            do {
+                try keychain.save(data: pskData, forAccount: pskAccount)
+                return .migrated
+            } catch {
+                return .failed
+            }
+        } catch {
+            return .failed
+        }
+    }
+
     private static func loadFromKeychain(keychain: any KeychainStoring, account: String) -> LoadedState {
         guard let data = try? keychain.retrieve(forAccount: account),
               let decoded = try? JSONDecoder().decode([TrustRecord].self, from: data) else {
@@ -66,22 +95,13 @@ public actor TrustStore {
         for var record in decoded {
             if let hex = record.preSharedKeyHex, let pskData = Data(hexString: hex), pskData.count == 32 {
                 let pskAccount = "\(account).psk.\(record.id.uuidString)"
-                if let existingPSK = try? keychain.retrieve(forAccount: pskAccount) {
-                    if existingPSK.count == 32 && existingPSK == pskData {
-                        // Already migrated consistently; safe to clear inline copy in memory.
-                        record.preSharedKeyHex = nil
-                    } else {
-                        // Corrupted length or mismatch with legacy PSK: retain inline copy, block overwrite, fail closed.
-                        mismatchedIds.insert(record.id)
-                    }
-                } else {
-                    do {
-                        try keychain.save(data: pskData, forAccount: pskAccount)
-                        record.preSharedKeyHex = nil
-                    } catch {
-                        // Migration failed: retain inline copy in memory and prevent overwriting storageAccount.
-                        failedIds.insert(record.id)
-                    }
+                switch attemptLegacyPSKMigration(pskData: pskData, pskAccount: pskAccount, keychain: keychain) {
+                case .migrated:
+                    record.preSharedKeyHex = nil
+                case .failed:
+                    failedIds.insert(record.id)
+                case .mismatched:
+                    mismatchedIds.insert(record.id)
                 }
             }
             dict[record.id] = record
@@ -105,12 +125,20 @@ public actor TrustStore {
                 failedMigrationRecordIds.remove(id)
                 continue
             }
-            do {
-                try keychain.save(data: pskData, forAccount: pskAccount(forPeerId: id))
+            switch Self.attemptLegacyPSKMigration(
+                pskData: pskData,
+                pskAccount: pskAccount(forPeerId: id),
+                keychain: keychain
+            ) {
+            case .migrated:
                 record.preSharedKeyHex = nil
                 records[id] = record
                 failedMigrationRecordIds.remove(id)
-            } catch {
+            case .mismatched:
+                failedMigrationRecordIds.remove(id)
+                mismatchedLegacyRecordIds.insert(id)
+                throw TrustStoreError.legacyPSKMismatch(id)
+            case .failed:
                 throw TrustStoreError.legacyMigrationFailed(id)
             }
         }
@@ -152,14 +180,19 @@ public actor TrustStore {
         if records.values.contains(where: { Self.normalizedKey($0.peer.publicKeyHex) == targetKey && $0.isRevoked }) {
             return nil
         }
-        if let keyData = try? keychain.retrieve(forAccount: pskAccount(forPeerId: id)), keyData.count == 32 {
-            return SymmetricKey(data: keyData)
+        do {
+            let keyData = try keychain.retrieve(forAccount: pskAccount(forPeerId: id))
+            return keyData.count == 32 ? SymmetricKey(data: keyData) : nil
+        } catch KeychainManager.KeychainError.itemNotFound {
+            // Legacy fallback only when PSK item is confirmed missing and no mismatch exists
+            if let hex = record.preSharedKeyHex, let data = Data(hexString: hex), data.count == 32 {
+                return SymmetricKey(data: data)
+            }
+            return nil
+        } catch {
+            // Fail closed on unexpected Keychain retrieval errors
+            return nil
         }
-        // Legacy fallback only when migration has not yet succeeded and no mismatch exists
-        if let hex = record.preSharedKeyHex, let data = Data(hexString: hex), data.count == 32 {
-            return SymmetricKey(data: data)
-        }
-        return nil
     }
 
     /// Retrieves the pairwise master secret for a given peer public key.

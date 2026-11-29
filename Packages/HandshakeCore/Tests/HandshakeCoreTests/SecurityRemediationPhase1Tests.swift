@@ -1005,4 +1005,99 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
         }
         XCTAssertEqual(execCount.get(), 1)
     }
+
+    // MARK: - F. Migration Retrieval Error & Safe Retry Regression Tests
+
+    func testLegacyMigrationUnexpectedRetrieveErrorDoesNotOverwriteAndRetriesSafely() async throws {
+        // Case 1: Existing matching PSK is temporarily inaccessible on load -> never overwritten, recovers cleanly
+        let kc1 = InMemoryKeychainStore()
+        let account1 = "test.migration.retrieve.err.match"
+        let id1 = UUID()
+        let pskAccount1 = "\(account1).psk.\(id1.uuidString)"
+        let peer1 = makeSyntheticIdentity(displayName: "Phone 1", deviceType: .iPhone)
+        let pskData1 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+
+        let peerJSON1 = try XCTUnwrap(String(data: try JSONEncoder().encode(peer1), encoding: .utf8))
+        let legacyJSON1 = """
+        [
+          {
+            "id": "\(id1.uuidString)",
+            "peer": \(peerJSON1),
+            "pairedAt": 0,
+            "lastSeenAt": 0,
+            "isRevoked": false,
+            "authorizedCapabilities": ["lock_screen"],
+            "preSharedKeyHex": "\(pskData1.hexString)"
+          }
+        ]
+        """
+        try kc1.save(data: XCTUnwrap(legacyJSON1.data(using: .utf8)), forAccount: account1)
+        try kc1.save(data: pskData1, forAccount: pskAccount1)
+        kc1.failOnRetrieveAccount = pskAccount1
+        kc1.failOnUpdateAccount = pskAccount1 // Ensure save would fail if mistakenly attempted
+
+        let store1 = TrustStore(keychain: kc1, storageAccount: account1)
+
+        // Preserves inline PSK and fails closed on retrievePreSharedKey while Keychain is inaccessible
+        let loaded1 = await store1.getRecord(id: id1)
+        XCTAssertEqual(loaded1?.preSharedKeyHex, pskData1.hexString)
+        let blockedPSK1 = await store1.retrievePreSharedKey(forPeerId: id1)
+        XCTAssertNil(blockedPSK1)
+
+        do {
+            try await store1.updateLastSeen(id: id1, date: Date())
+            XCTFail("Expected legacyMigrationFailed while retrieve fails")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .legacyMigrationFailed(id1))
+        }
+
+        // Recover retrieval: retry compares existing PSK, sees match, clears inline PSK without overwriting
+        kc1.failOnRetrieveAccount = nil
+        try await store1.updateLastSeen(id: id1, date: Date())
+        let recoveredRecord1 = await store1.getRecord(id: id1)
+        XCTAssertNil(recoveredRecord1?.preSharedKeyHex)
+        let recoveredPSK1 = await store1.retrievePreSharedKey(forPeerId: id1)
+        XCTAssertEqual(recoveredPSK1?.withUnsafeBytes { Data($0) }, pskData1)
+
+        // Case 2: Existing mismatched PSK is temporarily inaccessible on load -> retry detects mismatch instead of overwriting!
+        let kc2 = InMemoryKeychainStore()
+        let account2 = "test.migration.retrieve.err.mismatch"
+        let id2 = UUID()
+        let pskAccount2 = "\(account2).psk.\(id2.uuidString)"
+        let peer2 = makeSyntheticIdentity(displayName: "Phone 2", deviceType: .iPhone)
+        let legacyPSK2 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let existingDifferentPSK2 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+
+        let peerJSON2 = try XCTUnwrap(String(data: try JSONEncoder().encode(peer2), encoding: .utf8))
+        let legacyJSON2 = """
+        [
+          {
+            "id": "\(id2.uuidString)",
+            "peer": \(peerJSON2),
+            "pairedAt": 0,
+            "lastSeenAt": 0,
+            "isRevoked": false,
+            "authorizedCapabilities": ["lock_screen"],
+            "preSharedKeyHex": "\(legacyPSK2.hexString)"
+          }
+        ]
+        """
+        try kc2.save(data: XCTUnwrap(legacyJSON2.data(using: .utf8)), forAccount: account2)
+        try kc2.save(data: existingDifferentPSK2, forAccount: pskAccount2)
+        kc2.failOnRetrieveAccount = pskAccount2
+
+        let store2 = TrustStore(keychain: kc2, storageAccount: account2)
+        kc2.failOnRetrieveAccount = nil
+
+        do {
+            try await store2.updateLastSeen(id: id2, date: Date())
+            XCTFail("Expected legacyPSKMismatch on retry")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .legacyPSKMismatch(id2))
+        }
+        // Existing PSK item must NOT have been overwritten by legacyPSK2
+        XCTAssertEqual(try kc2.retrieve(forAccount: pskAccount2), existingDifferentPSK2)
+        let blockedPSK2 = await store2.retrievePreSharedKey(forPeerId: id2)
+        XCTAssertNil(blockedPSK2)
+    }
 }
