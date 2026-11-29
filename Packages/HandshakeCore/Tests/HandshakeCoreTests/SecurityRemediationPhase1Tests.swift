@@ -28,6 +28,7 @@ private final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable 
     var failOnAddAccount: String?
     var failOnRetrieveAccount: String?
     var failOnDeleteAccount: String?
+    var failOnDeleteAccounts: Set<String> = []
 
     func save(data: Data, forAccount account: String) throws {
         lock.lock()
@@ -66,7 +67,7 @@ private final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable 
     func delete(account: String) throws {
         lock.lock()
         defer { lock.unlock() }
-        if failOnDeleteAccount == account {
+        if failOnDeleteAccount == account || failOnDeleteAccounts.contains(account) {
             throw MockError.simulatedDeleteFailure
         }
         storage.removeValue(forKey: account)
@@ -1282,5 +1283,175 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
         let pendingAfterRetry = await store.pendingPSKDeletionIds()
         XCTAssertTrue(pendingAfterRetry.isEmpty)
         XCTAssertFalse(kc.contains(account: pskAccount))
+    }
+
+    // MARK: - H. Persistent PSK Deletion Journal Tests
+
+    func testFailedPSKDeletionPersistsJournalAndRecoversAcrossRestartAndClearsOnRetry() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.journal.persist.restart"
+        let journalAccount = "\(account).psk_deletion_journal"
+        let store1 = TrustStore(keychain: kc, storageAccount: account)
+        let id1 = UUID()
+        let id2 = UUID()
+        let psk1 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let psk2 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+
+        try await store1.addOrUpdate(TrustRecord(id: id1, peer: makeSyntheticIdentity(displayName: "Peer1", deviceType: .iPhone), preSharedKeyHex: psk1.hexString))
+        try await store1.addOrUpdate(TrustRecord(id: id2, peer: makeSyntheticIdentity(displayName: "Peer2", deviceType: .mac), preSharedKeyHex: psk2.hexString))
+
+        // Fail deletion for both id1 and id2 simultaneously
+        kc.failOnDeleteAccounts = [
+            "\(account).psk.\(id1.uuidString)",
+            "\(account).psk.\(id2.uuidString)"
+        ]
+        try await store1.revoke(id: id1)
+        try await store1.remove(id: id2)
+
+        // 1. Journal persisted with only UUIDs (never PSK material)
+        let journalData = try kc.retrieve(forAccount: journalAccount)
+        let journalString = String(data: journalData, encoding: .utf8) ?? ""
+        XCTAssertFalse(journalString.contains(psk1.hexString))
+        XCTAssertFalse(journalString.contains(psk2.hexString))
+        let persistedIds = Set(try JSONDecoder().decode([UUID].self, from: journalData))
+        XCTAssertEqual(persistedIds, [id1, id2])
+
+        // 2. Restart recovers pending IDs
+        let restartedStore = TrustStore(keychain: kc, storageAccount: account)
+        let recoveredPending = await restartedStore.pendingPSKDeletionIds()
+        XCTAssertEqual(recoveredPending, [id1, id2])
+        let blocked1 = await restartedStore.retrievePreSharedKey(forPeerId: id1)
+        let blocked2 = await restartedStore.retrievePreSharedKey(forPeerId: id2)
+        XCTAssertNil(blocked1)
+        XCTAssertNil(blocked2)
+
+        // 3 & 4. Restore Keychain access; subsequent store save retries and clears persistent journal
+        kc.failOnDeleteAccounts.removeAll()
+        let peer3 = makeSyntheticIdentity(displayName: "Peer3", deviceType: .iPhone)
+        try await restartedStore.addOrUpdate(TrustRecord(id: UUID(), peer: peer3, preSharedKeyHex: psk1.hexString))
+
+        let pendingAfterRecovery = await restartedStore.pendingPSKDeletionIds()
+        XCTAssertTrue(pendingAfterRecovery.isEmpty)
+        XCTAssertFalse(kc.contains(account: "\(account).psk.\(id1.uuidString)"))
+        XCTAssertFalse(kc.contains(account: "\(account).psk.\(id2.uuidString)"))
+        XCTAssertFalse(kc.contains(account: journalAccount))
+    }
+
+    func testSameUUIDRePairingFailsClosedWhileOldDeletionPendingAndProtectsNewPSK() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.journal.repairing"
+        let store1 = TrustStore(keychain: kc, storageAccount: account)
+        let sharedId = UUID()
+        let pskAccount = "\(account).psk.\(sharedId.uuidString)"
+        let oldPeer = makeSyntheticIdentity(displayName: "Old Peer", deviceType: .iPhone)
+        let oldPSK = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let newPSK = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+
+        try await store1.addOrUpdate(TrustRecord(id: sharedId, peer: oldPeer, preSharedKeyHex: oldPSK.hexString))
+        kc.failOnDeleteAccount = pskAccount
+        try await store1.remove(id: sharedId)
+
+        // Restart while old deletion is still failing
+        let restartedStore = TrustStore(keychain: kc, storageAccount: account)
+        let newPeer = makeSyntheticIdentity(displayName: "Re-paired Peer", deviceType: .iPhone)
+        do {
+            try await restartedStore.addOrUpdate(TrustRecord(id: sharedId, peer: newPeer, preSharedKeyHex: newPSK.hexString))
+            XCTFail("Expected pendingPSKDeletionFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .pendingPSKDeletionFailed(sharedId))
+        }
+        // Old PSK was not overwritten and pending journal entry was not blindly cleared
+        XCTAssertEqual(try kc.retrieve(forAccount: pskAccount), oldPSK)
+        let stillPending = await restartedStore.pendingPSKDeletionIds()
+        XCTAssertEqual(stillPending, [sharedId])
+
+        // Restore deletion capability, re-pair with same UUID, and trigger subsequent retry
+        kc.failOnDeleteAccount = nil
+        try await restartedStore.addOrUpdate(TrustRecord(id: sharedId, peer: newPeer, preSharedKeyHex: newPSK.hexString))
+
+        let pendingAfterRePair = await restartedStore.pendingPSKDeletionIds()
+        XCTAssertTrue(pendingAfterRePair.isEmpty)
+        let retrievedNewPSK = await restartedStore.retrievePreSharedKey(forPeerId: sharedId)
+        XCTAssertEqual(retrievedNewPSK?.withUnsafeBytes { Data($0) }, newPSK)
+
+        // Trigger another store save + restart: newly provisioned PSK must NEVER be deleted
+        try await restartedStore.addOrUpdate(TrustRecord(id: UUID(), peer: makeSyntheticIdentity(displayName: "Other", deviceType: .mac), preSharedKeyHex: oldPSK.hexString))
+        let restartedStore2 = TrustStore(keychain: kc, storageAccount: account)
+        let persistedNewPSK = await restartedStore2.retrievePreSharedKey(forPeerId: sharedId)
+        XCTAssertEqual(persistedNewPSK?.withUnsafeBytes { Data($0) }, newPSK)
+    }
+
+    func testDeletionJournalRetrievalFailureAndCorruptionFailClosedAndIdempotentRetries() async throws {
+        // 6. Journal retrieval failure does not silently become an empty journal
+        let kc1 = InMemoryKeychainStore()
+        let account1 = "test.journal.retrieve.fail"
+        let journal1 = "\(account1).psk_deletion_journal"
+        let id1 = UUID()
+        try kc1.save(data: try JSONEncoder().encode([id1]), forAccount: journal1)
+        kc1.failOnRetrieveAccount = journal1
+
+        let store1 = TrustStore(keychain: kc1, storageAccount: account1)
+        let candidate = TrustRecord(id: UUID(), peer: makeSyntheticIdentity(displayName: "Peer", deviceType: .iPhone), preSharedKeyHex: SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString })
+        do {
+            try await store1.addOrUpdate(candidate)
+            XCTFail("Expected storageRetrievalFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .storageRetrievalFailed)
+        }
+
+        // Recover journal retrieval: pending ID is recovered and cleared idempotently when PSK is absent
+        kc1.failOnRetrieveAccount = nil
+        try await store1.addOrUpdate(candidate)
+        let pending1 = await store1.pendingPSKDeletionIds()
+        XCTAssertTrue(pending1.isEmpty)
+        XCTAssertFalse(kc1.contains(account: journal1))
+
+        // 7. Corrupted journal data blocks unsafe mutations
+        let kc2 = InMemoryKeychainStore()
+        let account2 = "test.journal.corrupt"
+        let journal2 = "\(account2).psk_deletion_journal"
+        let corruptedBytes = Data("corrupt-journal-{{{".utf8)
+        try kc2.save(data: corruptedBytes, forAccount: journal2)
+        let store2 = TrustStore(keychain: kc2, storageAccount: account2)
+        do {
+            try await store2.addOrUpdate(candidate)
+            XCTFail("Expected storageCorrupted")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .storageCorrupted)
+        }
+        XCTAssertEqual(try kc2.retrieve(forAccount: journal2), corruptedBytes)
+
+        // 8. Journal persistence failure is surfaced and handled fail-closed
+        let kc3 = InMemoryKeychainStore()
+        let account3 = "test.journal.save.fail"
+        let journal3 = "\(account3).psk_deletion_journal"
+        let store3 = TrustStore(keychain: kc3, storageAccount: account3)
+        let id3 = UUID()
+        let psk3 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        try await store3.addOrUpdate(TrustRecord(id: id3, peer: makeSyntheticIdentity(displayName: "Peer3", deviceType: .iPhone), preSharedKeyHex: psk3.hexString))
+
+        kc3.failOnDeleteAccount = "\(account3).psk.\(id3.uuidString)"
+        kc3.failOnSaveAccount = journal3
+        do {
+            try await store3.revoke(id: id3)
+            XCTFail("Expected deletionJournalPersistenceFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .deletionJournalPersistenceFailed)
+        }
+        let pending3 = await store3.pendingPSKDeletionIds()
+        XCTAssertEqual(pending3, [id3])
+        let blocked3 = await store3.retrievePreSharedKey(forPeerId: id3)
+        XCTAssertNil(blocked3)
+
+        // 9. Repeated deletion retries are idempotent even when item is already absent
+        kc3.failOnDeleteAccount = nil
+        kc3.failOnSaveAccount = nil
+        let retry1 = await store3.deletePreSharedKey(forPeerId: id3)
+        let retry2 = await store3.deletePreSharedKey(forPeerId: id3)
+        XCTAssertTrue(retry1)
+        XCTAssertTrue(retry2)
+        let pendingAfterIdempotentRetries = await store3.pendingPSKDeletionIds()
+        XCTAssertTrue(pendingAfterIdempotentRetries.isEmpty)
+        XCTAssertFalse(kc3.contains(account: journal3))
     }
 }

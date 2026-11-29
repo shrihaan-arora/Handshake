@@ -29,38 +29,33 @@ Original audit clone (`/Users/SHREEHANARORA/security-audit-skill/Handshake/targe
 ## 2. Final Test & Build Results
 
 - **Phase 1 Security Regression Suite (`swift test --filter SecurityRemediationPhase1Tests`):**
-  - **22 / 22 passed** (`0` failures in `0.671s`):
-    1. `testPairingCompletionNeverSerializesSyntheticPSK`
-    2. `testEndToEndPairingSanitizesCompletionAndPreservesLocalKeychainPSKs`
-    3. `testLegacyDuplicateRecordsRevokeAllAndDeleteAllPSKs`
-    4. `testAddOrUpdateDeduplicatesRepeatedPairingAndRevocationIsIdempotent`
-    5. `testLegacyPartialRevocationFailsClosedOnLoad`
-    6. `testPersistenceFailureRollsBackInMemoryState`
-    7. `testLegacyInlinePSKMigrationAndRevocationCleanup`
-    8. `testRemoveAllDeletesStorageAccountAndPSKs`
-    9. `testRemoveAllFailureRollsBackInMemoryState`
-    10. `testLegacyMigrationSaveFailureRetainsLegacyPSKAndBlocksOverwrite`
-    11. `testLegacyMigrationMismatchedExistingPSKBlocksOverwriteAndFailsClosed`
-    12. `testRetrievePreSharedKeyRejectsMissingRevokedRemovedAndDuplicateOrphanedPSKs`
-    13. `testAddOrUpdateFailureRollsBackBothRecordsAndKeychainPSK`
-    14. `testKeychainSaveUpdateFailurePreservesExistingPSK`
-    15. `testAddOrUpdateRetrievalFailureAndNewPSKInsertionFailureAndRollbackFailure`
-    16. `testHandshakeServerDirectEnvelopeFailsClosedOnMissingAndMismatchedPSK`
-    17. `testHandshakeServerAuthenticSessionWorksAndRevokedDeviceRejected`
-    18. `testHandshakeServerDirectEnvelopeWithValidAndIncorrectPSK`
-    19. `testLegacyMigrationUnexpectedRetrieveErrorDoesNotOverwriteAndRetriesSafely`
-    20. `testInaccessibleStorageBlocksOverwriteAndRecoversSafely`
-    21. `testCorruptedStorageBlocksMutationsAndPreservesStoredData`
-    22. `testQuarantinedRecordPreservesQuarantineAfterFailedUpdate`
-- **Complete `HandshakeCore` Suite (`swift test --package-path Packages/HandshakeCore`):**
-  - **182 / 183 passed**, `1` pre-existing host timing failure: `BenchmarkTests.testEndToEndLoopbackCommandLatency` (`69.59 ms` avg vs `< 50.0 ms` threshold; reproducible on untouched baseline `c0e5431` at `130.17 ms` avg).
-- **macOS App Build (`xcodebuild -scheme Handshake-macOS -destination 'platform=macOS' CODE_SIGN_ALLOWED=NO build`):** **`BUILD SUCCEEDED`**
-- **iOS Simulator Build (`xcodebuild -scheme Handshake-iOS -destination 'generic/platform=iOS Simulator' CODE_SIGN_ALLOWED=NO build`):** **`BUILD SUCCEEDED`**
-- **`git diff --check`:** Clean (`0` issues).
+  - **27 / 27 passed** (`0` failures in `0.675s`), including 3 new persistent deletion-journal tests:
+    - `testFailedPSKDeletionPersistsJournalAndRecoversAcrossRestartAndClearsOnRetry`
+    - `testSameUUIDRePairingFailsClosedWhileOldDeletionPendingAndProtectsNewPSK`
+    - `testDeletionJournalRetrievalFailureAndCorruptionFailClosedAndIdempotentRetries`
+- **Complete `HandshakeCore` Suite (`swift test --package-path Packages/HandshakeCore`, isolated):**
+  - **187 / 188 passed**, `1` pre-existing host timing failure: `BenchmarkTests.testEndToEndLoopbackCommandLatency` (`72.39 ms` avg vs `< 50.0 ms` threshold; reproducible on untouched baseline `c0e5431` at `130.17 ms` avg).
+- **macOS App Build (`xcodebuild -project Handshake.xcodeproj -scheme Handshake-macOS -destination 'platform=macOS' build`):** **`BUILD SUCCEEDED`**
+- **iOS Simulator Build (`xcodebuild -project Handshake.xcodeproj -scheme Handshake-iOS -destination 'generic/platform=iOS Simulator' build`):** **`BUILD SUCCEEDED`**
+- **`git diff --check main..HEAD`:** Clean (`0` issues).
 
 ---
 
-## 3. Remaining Risks
+## 3. Persistent PSK Deletion Journal & Re-Pairing Safety
 
+- **Account Separation:** `TrustStore` uses four distinct Keychain accounts:
+  1. Metadata store: `storageAccount`
+  2. Per-peer PSK items: `"\(storageAccount).psk.\(id.uuidString)"`
+  3. Rollback quarantine: `"\(storageAccount).quarantine"`
+  4. Pending PSK deletion journal: `"\(storageAccount).psk_deletion_journal"` (stores only sorted `[UUID]` JSON; never stores PSK values).
+- **Load & Failure Semantics:** On `TrustStore.init` (and `ensureStoreLoaded()`), `KeychainError.itemNotFound` on the journal yields an empty set; unexpected retrieval errors yield `.storageRetrievalFailed`; malformed JSON yields `.storageCorrupted`. Mutations fail closed without overwriting storage.
+- **Retry & Recovery:** When `deletePreSharedKey(forPeerId:)` fails, the UUID is added to `pendingPSKDeletionRecordIds`, persisted to the deletion journal, logged without secret material via `OSLog`, and blocked from `retrievePreSharedKey(forPeerId:)`. Subsequent `saveToKeychain()` calls retry pending deletions for inactive/revoked records, treating `itemNotFound` as deleted and removing journal entries only after deletion is confirmed. Journal persistence failures surface `TrustStoreError.deletionJournalPersistenceFailed`.
+- **Same-UUID Re-Pairing Protection:** Before `addOrUpdate(_:)` writes a new PSK for `record.id`, `resolvePendingDeletionBeforeRePairing(forPeerId:)` checks `pendingPSKDeletionRecordIds`. If the UUID has a pending deletion, `TrustStore` must delete the old PSK and clear its journal entry *first*; if deletion fails, it throws `TrustStoreError.pendingPSKDeletionFailed(record.id)` without overwriting the account or clearing the journal. Active records are also skipped by `retryPendingPSKDeletions()`, ensuring a stale retry can never delete a newly provisioned PSK.
+
+---
+
+## 4. Remaining Risks
+
+- **Total Keychain Failure:** If Keychain fails writes simultaneously to both a peer PSK account (or `storageAccount`) and the `.psk_deletion_journal` / `.quarantine` accounts, `TrustStore` surfaces the error and fails closed in memory, but cannot persist the journal/quarantine state across a process restart while the Keychain itself refuses all writes.
 - **Deferred Scope (Phase 2+):** `CommandAcknowledgment` key pinning/commandId/freshness (`HandshakeClient.swift`, Phase 2), pre-auth SQLite audit DB pollution, pre-auth `activePairingSession` teardown, concurrent pairing race, `validateAndRecordSessionId` pre-auth eviction, `HandshakeClient`/`BLETransport` hardening remain open for subsequent phases.
-- **Benchmark Threshold:** `BenchmarkTests.testEndToEndLoopbackCommandLatency` uses a hardcoded `< 50.0 ms` threshold that fails on this host both before (`130.17 ms`) and after (`69.59 ms`) Phase 1 changes.
+- **Benchmark Threshold:** `BenchmarkTests.testEndToEndLoopbackCommandLatency` uses a hardcoded `< 50.0 ms` threshold that fails on this host both before (`130.17 ms`) and after (`72.39 ms`) Phase 1 changes.

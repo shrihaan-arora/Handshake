@@ -11,6 +11,8 @@ public actor TrustStore {
         case legacyMigrationFailed(UUID)
         case legacyPSKMismatch(UUID)
         case rollbackFailed(UUID)
+        case pendingPSKDeletionFailed(UUID)
+        case deletionJournalPersistenceFailed
         case storageRetrievalFailed
         case storageCorrupted
 
@@ -22,6 +24,10 @@ public actor TrustStore {
                 return "Legacy inline PSK for trust record \(id.uuidString) does not match existing Keychain PSK data."
             case .rollbackFailed(let id):
                 return "Persistence failed and Keychain PSK rollback failed for trust record \(id.uuidString)."
+            case .pendingPSKDeletionFailed(let id):
+                return "Cannot re-pair trust record \(id.uuidString) while its previous PSK deletion is still pending."
+            case .deletionJournalPersistenceFailed:
+                return "Failed to persist the Keychain PSK deletion journal."
             case .storageRetrievalFailed:
                 return "Failed to retrieve trust store metadata from Keychain."
             case .storageCorrupted:
@@ -52,6 +58,7 @@ public actor TrustStore {
         self.failedMigrationRecordIds = loaded.failedMigrationRecordIds
         self.mismatchedLegacyRecordIds = loaded.mismatchedLegacyRecordIds
         self.failedRollbackRecordIds = loaded.failedRollbackRecordIds
+        self.pendingPSKDeletionRecordIds = loaded.pendingPSKDeletionRecordIds
         self.initialLoadError = loaded.loadError
     }
 
@@ -65,11 +72,16 @@ public actor TrustStore {
         "\(storageAccount).quarantine"
     }
 
+    private static func deletionJournalAccount(for storageAccount: String) -> String {
+        "\(storageAccount).psk_deletion_journal"
+    }
+
     private struct LoadedState {
         var records: [UUID: TrustRecord]
         var failedMigrationRecordIds: Set<UUID>
         var mismatchedLegacyRecordIds: Set<UUID>
         var failedRollbackRecordIds: Set<UUID>
+        var pendingPSKDeletionRecordIds: Set<UUID>
         var loadError: TrustStoreError?
     }
 
@@ -114,6 +126,7 @@ public actor TrustStore {
                     failedMigrationRecordIds: [],
                     mismatchedLegacyRecordIds: [],
                     failedRollbackRecordIds: [],
+                    pendingPSKDeletionRecordIds: [],
                     loadError: .storageCorrupted
                 )
             }
@@ -125,6 +138,35 @@ public actor TrustStore {
                 failedMigrationRecordIds: [],
                 mismatchedLegacyRecordIds: [],
                 failedRollbackRecordIds: [],
+                pendingPSKDeletionRecordIds: [],
+                loadError: .storageRetrievalFailed
+            )
+        }
+
+        let pendingDeletionIds: Set<UUID>
+        do {
+            let journalData = try keychain.retrieve(forAccount: deletionJournalAccount(for: account))
+            do {
+                pendingDeletionIds = Set(try JSONDecoder().decode([UUID].self, from: journalData))
+            } catch {
+                return LoadedState(
+                    records: [:],
+                    failedMigrationRecordIds: [],
+                    mismatchedLegacyRecordIds: [],
+                    failedRollbackRecordIds: [],
+                    pendingPSKDeletionRecordIds: [],
+                    loadError: .storageCorrupted
+                )
+            }
+        } catch KeychainManager.KeychainError.itemNotFound {
+            pendingDeletionIds = []
+        } catch {
+            return LoadedState(
+                records: [:],
+                failedMigrationRecordIds: [],
+                mismatchedLegacyRecordIds: [],
+                failedRollbackRecordIds: [],
+                pendingPSKDeletionRecordIds: [],
                 loadError: .storageRetrievalFailed
             )
         }
@@ -138,6 +180,7 @@ public actor TrustStore {
                 failedMigrationRecordIds: [],
                 mismatchedLegacyRecordIds: [],
                 failedRollbackRecordIds: quarantinedIds,
+                pendingPSKDeletionRecordIds: pendingDeletionIds,
                 loadError: nil
             )
         } catch {
@@ -146,6 +189,7 @@ public actor TrustStore {
                 failedMigrationRecordIds: [],
                 mismatchedLegacyRecordIds: [],
                 failedRollbackRecordIds: quarantinedIds,
+                pendingPSKDeletionRecordIds: pendingDeletionIds,
                 loadError: .storageRetrievalFailed
             )
         }
@@ -159,6 +203,7 @@ public actor TrustStore {
                 failedMigrationRecordIds: [],
                 mismatchedLegacyRecordIds: [],
                 failedRollbackRecordIds: quarantinedIds,
+                pendingPSKDeletionRecordIds: pendingDeletionIds,
                 loadError: .storageCorrupted
             )
         }
@@ -186,6 +231,7 @@ public actor TrustStore {
             failedMigrationRecordIds: failedIds,
             mismatchedLegacyRecordIds: mismatchedIds,
             failedRollbackRecordIds: quarantinedIds,
+            pendingPSKDeletionRecordIds: pendingDeletionIds,
             loadError: nil
         )
     }
@@ -205,6 +251,7 @@ public actor TrustStore {
             self.failedMigrationRecordIds = reloaded.failedMigrationRecordIds
             self.mismatchedLegacyRecordIds = reloaded.mismatchedLegacyRecordIds
             self.failedRollbackRecordIds = reloaded.failedRollbackRecordIds
+            self.pendingPSKDeletionRecordIds = reloaded.pendingPSKDeletionRecordIds
             self.initialLoadError = nil
         default:
             throw loadError
@@ -261,13 +308,89 @@ public actor TrustStore {
         }
     }
 
-    private func retryPendingPSKDeletions() {
+    private func persistDeletionJournal() throws {
+        let account = Self.deletionJournalAccount(for: storageAccount)
+        if pendingPSKDeletionRecordIds.isEmpty {
+            try keychain.delete(account: account)
+            return
+        }
+        let sorted = Array(pendingPSKDeletionRecordIds).sorted { $0.uuidString < $1.uuidString }
+        let data = try JSONEncoder().encode(sorted)
+        try keychain.save(data: data, forAccount: account)
+    }
+
+    private func performPSKDeletion(forPeerId id: UUID) -> (deleted: Bool, journalPersisted: Bool) {
+        do {
+            try keychain.delete(account: pskAccount(forPeerId: id))
+            if pendingPSKDeletionRecordIds.contains(id) {
+                pendingPSKDeletionRecordIds.remove(id)
+                do {
+                    try persistDeletionJournal()
+                } catch {
+                    pendingPSKDeletionRecordIds.insert(id)
+                    Self.logger.error("Failed to clear peer \(id.uuidString, privacy: .public) from PSK deletion journal: \(error.localizedDescription, privacy: .public)")
+                    return (true, false)
+                }
+            }
+            return (true, true)
+        } catch {
+            pendingPSKDeletionRecordIds.insert(id)
+            Self.logger.error("Failed to delete PSK Keychain item for peer \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            do {
+                try persistDeletionJournal()
+                return (false, true)
+            } catch {
+                Self.logger.error("Failed to persist PSK deletion journal for peer \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                return (false, false)
+            }
+        }
+    }
+
+    private func deletePreSharedKeysOrThrowOnJournalFailure(forPeerIds ids: [UUID]) throws {
+        var journalFailure = false
+        for id in ids {
+            let outcome = performPSKDeletion(forPeerId: id)
+            if !outcome.journalPersisted {
+                journalFailure = true
+            }
+        }
+        if journalFailure {
+            throw TrustStoreError.deletionJournalPersistenceFailed
+        }
+    }
+
+    private func resolvePendingDeletionBeforeRePairing(forPeerId id: UUID) throws {
+        guard pendingPSKDeletionRecordIds.contains(id) else { return }
+        do {
+            try keychain.delete(account: pskAccount(forPeerId: id))
+        } catch {
+            Self.logger.error("Blocked re-pairing for peer \(id.uuidString, privacy: .public) because pending PSK deletion failed: \(error.localizedDescription, privacy: .public)")
+            throw TrustStoreError.pendingPSKDeletionFailed(id)
+        }
+        pendingPSKDeletionRecordIds.remove(id)
+        do {
+            try persistDeletionJournal()
+        } catch {
+            pendingPSKDeletionRecordIds.insert(id)
+            Self.logger.error("Failed to update PSK deletion journal before re-pairing peer \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            throw TrustStoreError.deletionJournalPersistenceFailed
+        }
+    }
+
+    private func retryPendingPSKDeletions() throws {
+        var journalFailure = false
         for id in Array(pendingPSKDeletionRecordIds) {
             if let existing = records[id], !existing.isRevoked {
-                pendingPSKDeletionRecordIds.remove(id)
+                // Active records must never have their PSK deleted by a stale retry
                 continue
             }
-            _ = deletePreSharedKey(forPeerId: id)
+            let outcome = performPSKDeletion(forPeerId: id)
+            if !outcome.journalPersisted {
+                journalFailure = true
+            }
+        }
+        if journalFailure {
+            throw TrustStoreError.deletionJournalPersistenceFailed
         }
     }
 
@@ -280,7 +403,7 @@ public actor TrustStore {
         }
         let data = try JSONEncoder().encode(array)
         try keychain.save(data: data, forAccount: storageAccount)
-        retryPendingPSKDeletions()
+        try retryPendingPSKDeletions()
     }
 
     // MARK: - Key Management (Keychain-Isolated Master Secrets)
@@ -337,18 +460,11 @@ public actor TrustStore {
     }
 
     /// Securely deletes the pairwise master secret from Keychain upon revocation or removal.
-    /// Returns true if the item was deleted or absent; records failed deletions for retry and observability.
+    /// Returns true only when both Keychain deletion and deletion-journal cleanup are confirmed.
     @discardableResult
     public func deletePreSharedKey(forPeerId id: UUID) -> Bool {
-        do {
-            try keychain.delete(account: pskAccount(forPeerId: id))
-            pendingPSKDeletionRecordIds.remove(id)
-            return true
-        } catch {
-            pendingPSKDeletionRecordIds.insert(id)
-            Self.logger.error("Failed to delete PSK Keychain item for peer \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            return false
-        }
+        let outcome = performPSKDeletion(forPeerId: id)
+        return outcome.deleted && outcome.journalPersisted
     }
 
     // MARK: - Query & Mutation
@@ -357,6 +473,7 @@ public actor TrustStore {
     /// deduplicating any prior records sharing the same normalized public key.
     public func addOrUpdate(_ record: TrustRecord) throws {
         try ensureStoreLoaded()
+        try resolvePendingDeletionBeforeRePairing(forPeerId: record.id)
         let previousRecords = records
         let previousFailedIds = failedMigrationRecordIds
         let previousMismatchedIds = mismatchedLegacyRecordIds
@@ -435,9 +552,7 @@ public actor TrustStore {
             persistQuarantineIds()
         }
 
-        for oldId in supersededIds {
-            deletePreSharedKey(forPeerId: oldId)
-        }
+        try deletePreSharedKeysOrThrowOnJournalFailure(forPeerIds: supersededIds)
     }
 
     /// Retrieves a trust record by the peer's record ID.
@@ -510,9 +625,7 @@ public actor TrustStore {
             persistQuarantineIds()
         }
 
-        for matchId in matchingIds {
-            deletePreSharedKey(forPeerId: matchId)
-        }
+        try deletePreSharedKeysOrThrowOnJournalFailure(forPeerIds: matchingIds)
     }
 
     /// Completely removes a device record (and any duplicate records for its key) from the trust store.
@@ -553,9 +666,7 @@ public actor TrustStore {
             persistQuarantineIds()
         }
 
-        for matchId in matchingIds {
-            deletePreSharedKey(forPeerId: matchId)
-        }
+        try deletePreSharedKeysOrThrowOnJournalFailure(forPeerIds: matchingIds)
     }
 
     /// Updates the last seen timestamp of an active peer connection.
@@ -585,7 +696,7 @@ public actor TrustStore {
         let previousFailedIds = failedMigrationRecordIds
         let previousMismatchedIds = mismatchedLegacyRecordIds
         let previousFailedRollbackIds = failedRollbackRecordIds
-        let allIds = Array(records.keys)
+        let allIds = Array(Set(records.keys).union(pendingPSKDeletionRecordIds))
         records.removeAll()
         failedMigrationRecordIds.removeAll()
         mismatchedLegacyRecordIds.removeAll()
@@ -600,8 +711,6 @@ public actor TrustStore {
             throw error
         }
         persistQuarantineIds()
-        for id in allIds {
-            deletePreSharedKey(forPeerId: id)
-        }
+        try deletePreSharedKeysOrThrowOnJournalFailure(forPeerIds: allIds)
     }
 }
