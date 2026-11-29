@@ -346,14 +346,26 @@ public actor TrustStore {
         }
     }
 
-    private func deletePreSharedKeysOrThrowOnJournalFailure(forPeerIds ids: [UUID]) throws {
+    private func runPostCommitPSKCleanup(deletingPeerIds: [UUID] = []) throws {
+        let pendingToRetry = Array(pendingPSKDeletionRecordIds.subtracting(deletingPeerIds))
         var journalFailure = false
-        for id in ids {
-            let outcome = performPSKDeletion(forPeerId: id)
-            if !outcome.journalPersisted {
+
+        for id in deletingPeerIds {
+            if !performPSKDeletion(forPeerId: id).journalPersisted {
                 journalFailure = true
             }
         }
+
+        for id in pendingToRetry {
+            if let existing = records[id], !existing.isRevoked {
+                // Active records must never have their PSK deleted by a stale retry
+                continue
+            }
+            if !performPSKDeletion(forPeerId: id).journalPersisted {
+                journalFailure = true
+            }
+        }
+
         if journalFailure {
             throw TrustStoreError.deletionJournalPersistenceFailed
         }
@@ -377,23 +389,6 @@ public actor TrustStore {
         }
     }
 
-    private func retryPendingPSKDeletions() throws {
-        var journalFailure = false
-        for id in Array(pendingPSKDeletionRecordIds) {
-            if let existing = records[id], !existing.isRevoked {
-                // Active records must never have their PSK deleted by a stale retry
-                continue
-            }
-            let outcome = performPSKDeletion(forPeerId: id)
-            if !outcome.journalPersisted {
-                journalFailure = true
-            }
-        }
-        if journalFailure {
-            throw TrustStoreError.deletionJournalPersistenceFailed
-        }
-    }
-
     private func saveToKeychain() throws {
         try ensureStoreLoaded()
         try retryPendingLegacyMigrations()
@@ -403,7 +398,6 @@ public actor TrustStore {
         }
         let data = try JSONEncoder().encode(array)
         try keychain.save(data: data, forAccount: storageAccount)
-        try retryPendingPSKDeletions()
     }
 
     // MARK: - Key Management (Keychain-Isolated Master Secrets)
@@ -413,7 +407,10 @@ public actor TrustStore {
     }
 
     /// Stores the pairwise master secret in dedicated Keychain storage.
+    /// Enforces initial store loading and resolves any pending PSK deletion before writing.
     public func savePreSharedKey(_ psk: SymmetricKey, forPeerId id: UUID) throws {
+        try ensureStoreLoaded()
+        try resolvePendingDeletionBeforeRePairing(forPeerId: id)
         let keyData = psk.withUnsafeBytes { Data($0) }
         try keychain.save(data: keyData, forAccount: pskAccount(forPeerId: id))
     }
@@ -552,7 +549,7 @@ public actor TrustStore {
             persistQuarantineIds()
         }
 
-        try deletePreSharedKeysOrThrowOnJournalFailure(forPeerIds: supersededIds)
+        try runPostCommitPSKCleanup(deletingPeerIds: supersededIds)
     }
 
     /// Retrieves a trust record by the peer's record ID.
@@ -625,7 +622,7 @@ public actor TrustStore {
             persistQuarantineIds()
         }
 
-        try deletePreSharedKeysOrThrowOnJournalFailure(forPeerIds: matchingIds)
+        try runPostCommitPSKCleanup(deletingPeerIds: matchingIds)
     }
 
     /// Completely removes a device record (and any duplicate records for its key) from the trust store.
@@ -666,7 +663,7 @@ public actor TrustStore {
             persistQuarantineIds()
         }
 
-        try deletePreSharedKeysOrThrowOnJournalFailure(forPeerIds: matchingIds)
+        try runPostCommitPSKCleanup(deletingPeerIds: matchingIds)
     }
 
     /// Updates the last seen timestamp of an active peer connection.
@@ -682,6 +679,7 @@ public actor TrustStore {
             records = previousRecords
             throw error
         }
+        try runPostCommitPSKCleanup()
     }
 
     /// Returns all registered trust records.
@@ -711,6 +709,6 @@ public actor TrustStore {
             throw error
         }
         persistQuarantineIds()
-        try deletePreSharedKeysOrThrowOnJournalFailure(forPeerIds: allIds)
+        try runPostCommitPSKCleanup(deletingPeerIds: allIds)
     }
 }

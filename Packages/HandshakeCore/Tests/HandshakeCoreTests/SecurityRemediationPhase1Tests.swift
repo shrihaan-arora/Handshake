@@ -1454,4 +1454,141 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
         XCTAssertTrue(pendingAfterIdempotentRetries.isEmpty)
         XCTAssertFalse(kc3.contains(account: journal3))
     }
+
+    // MARK: - I. Metadata Transaction Consistency & PSK Write Guard Tests
+
+    func testPostCommitJournalFailureDoesNotDesynchronizeMetadataOrPSKsAcrossMutationsAndRestarts() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.tx.consistency"
+        let journalAccount = "\(account).psk_deletion_journal"
+        let store = TrustStore(keychain: kc, storageAccount: account)
+
+        // Seed a pending deletion journal entry for idPending
+        let idPending = UUID()
+        let pskPending = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        try await store.addOrUpdate(TrustRecord(id: idPending, peer: makeSyntheticIdentity(displayName: "Pending", deviceType: .iPhone), preSharedKeyHex: pskPending.hexString))
+        kc.failOnDeleteAccount = "\(account).psk.\(idPending.uuidString)"
+        try await store.remove(id: idPending)
+
+        // Force post-commit journal deletion failure when clearing the last pending ID
+        kc.failOnDeleteAccount = journalAccount
+
+        // 1. addOrUpdate commits recA + pskA, surfaces deletionJournalPersistenceFailed, keeps in-memory/Keychain consistent
+        let recAId = UUID()
+        let peerA = makeSyntheticIdentity(displayName: "PeerA", deviceType: .iPhone)
+        let pskA = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let recA = TrustRecord(id: recAId, peer: peerA, preSharedKeyHex: pskA.hexString)
+        do {
+            try await store.addOrUpdate(recA)
+            XCTFail("Expected deletionJournalPersistenceFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .deletionJournalPersistenceFailed)
+        }
+        let trustedA = await store.isDeviceTrusted(publicKeyHex: peerA.publicKeyHex)
+        let retrievedPSKA = await store.retrievePreSharedKey(forPeerId: recAId)
+        XCTAssertTrue(trustedA)
+        XCTAssertEqual(retrievedPSKA?.withUnsafeBytes { Data($0) }, pskA)
+
+        // Restart check after addOrUpdate post-commit journal error
+        let restarted1 = TrustStore(keychain: kc, storageAccount: account)
+        let restartedTrustedA = await restarted1.isDeviceTrusted(publicKeyHex: peerA.publicKeyHex)
+        let restartedPSKA = await restarted1.retrievePreSharedKey(forPeerId: recAId)
+        XCTAssertTrue(restartedTrustedA)
+        XCTAssertEqual(restartedPSKA?.withUnsafeBytes { Data($0) }, pskA)
+
+        // 2. updateLastSeen commits timestamp in memory and Keychain despite post-commit journal failure
+        let updatedDate = Date(timeIntervalSince1970: 1_800_000_000)
+        do {
+            try await restarted1.updateLastSeen(id: recAId, date: updatedDate)
+            XCTFail("Expected deletionJournalPersistenceFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .deletionJournalPersistenceFailed)
+        }
+        let inMemRecA = await restarted1.getRecord(id: recAId)
+        XCTAssertEqual(inMemRecA?.lastSeenAt.timeIntervalSince1970 ?? 0, updatedDate.timeIntervalSince1970, accuracy: 0.001)
+        let restarted2 = TrustStore(keychain: kc, storageAccount: account)
+        let persistedRecA = await restarted2.getRecord(id: recAId)
+        XCTAssertEqual(persistedRecA?.lastSeenAt.timeIntervalSince1970 ?? 0, updatedDate.timeIntervalSince1970, accuracy: 0.001)
+
+        // 3. revoke commits revocation in memory and Keychain (never un-revoked in memory) despite post-commit journal failure
+        do {
+            try await restarted2.revoke(id: recAId)
+            XCTFail("Expected deletionJournalPersistenceFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .deletionJournalPersistenceFailed)
+        }
+        let trustedAfterRevoke = await restarted2.isDeviceTrusted(publicKeyHex: peerA.publicKeyHex)
+        let revokedRecA = await restarted2.getRecord(id: recAId)
+        let pskAfterRevoke = await restarted2.retrievePreSharedKey(forPeerId: recAId)
+        XCTAssertFalse(trustedAfterRevoke)
+        XCTAssertEqual(revokedRecA?.isRevoked, true)
+        XCTAssertNil(pskAfterRevoke)
+        let restarted3 = TrustStore(keychain: kc, storageAccount: account)
+        let restartedRevoked = await restarted3.getRecord(id: recAId)
+        XCTAssertEqual(restartedRevoked?.isRevoked, true)
+
+        // 4. remove commits removal in memory and Keychain despite post-commit journal failure
+        do {
+            try await restarted3.remove(id: recAId)
+            XCTFail("Expected deletionJournalPersistenceFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .deletionJournalPersistenceFailed)
+        }
+        let removedInMem = await restarted3.getRecord(id: recAId)
+        XCTAssertNil(removedInMem)
+        let restarted4 = TrustStore(keychain: kc, storageAccount: account)
+        let removedOnRestart = await restarted4.getRecord(id: recAId)
+        XCTAssertNil(removedOnRestart)
+    }
+
+    func testSavePreSharedKeyCannotBypassPendingDeletionOrStoreLoadFailure() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.savepsk.invariant"
+        let store = TrustStore(keychain: kc, storageAccount: account)
+        let peerId = UUID()
+        let pskAccount = "\(account).psk.\(peerId.uuidString)"
+        let oldPSK = SymmetricKey(size: .bits256)
+        let newPSK = SymmetricKey(size: .bits256)
+        let oldData = oldPSK.withUnsafeBytes { Data($0) }
+        let newData = newPSK.withUnsafeBytes { Data($0) }
+
+        try await store.addOrUpdate(TrustRecord(
+            id: peerId,
+            peer: makeSyntheticIdentity(displayName: "Peer", deviceType: .iPhone),
+            preSharedKeyHex: oldData.hexString
+        ))
+
+        kc.failOnDeleteAccount = pskAccount
+        try await store.remove(id: peerId)
+
+        // Direct call to public savePreSharedKey while pending deletion fails cannot overwrite old PSK or clear journal
+        do {
+            try await store.savePreSharedKey(newPSK, forPeerId: peerId)
+            XCTFail("Expected pendingPSKDeletionFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .pendingPSKDeletionFailed(peerId))
+        }
+        XCTAssertEqual(try kc.retrieve(forAccount: pskAccount), oldData)
+        let pending = await store.pendingPSKDeletionIds()
+        XCTAssertEqual(pending, [peerId])
+
+        // Corrupted/inaccessible store also blocks direct savePreSharedKey calls
+        kc.failOnDeleteAccount = nil
+        let kcFail = InMemoryKeychainStore()
+        let failAccount = "test.savepsk.corrupt"
+        try kcFail.save(data: Data("bad-json{{{".utf8), forAccount: failAccount)
+        let corruptStore = TrustStore(keychain: kcFail, storageAccount: failAccount)
+        do {
+            try await corruptStore.savePreSharedKey(newPSK, forPeerId: UUID())
+            XCTFail("Expected storageCorrupted")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .storageCorrupted)
+        }
+
+        // Once old deletion succeeds, savePreSharedKey resolves the journal entry and writes newPSK safely
+        try await store.savePreSharedKey(newPSK, forPeerId: peerId)
+        let pendingAfterSave = await store.pendingPSKDeletionIds()
+        XCTAssertTrue(pendingAfterSave.isEmpty)
+        XCTAssertEqual(try kc.retrieve(forAccount: pskAccount), newData)
+    }
 }
