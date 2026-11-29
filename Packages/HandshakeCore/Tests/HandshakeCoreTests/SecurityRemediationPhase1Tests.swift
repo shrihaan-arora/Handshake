@@ -282,7 +282,7 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
         XCTAssertNil(pskAfter)
     }
 
-    func testLegacyPartialRevocationFailsClosedOnLoad() async {
+    func testLegacyPartialRevocationFailsClosedOnLoad() async throws {
         let kc = InMemoryKeychainStore()
         let account = "test.partial.legacy"
         let keyHex = P256.Signing.PrivateKey().publicKey.rawRepresentation.hexString
@@ -298,7 +298,7 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
             peer: makeSyntheticIdentity(displayName: "Sibling", deviceType: .iPhone, publicKeyHex: keyHex.uppercased()),
             isRevoked: false
         )
-        try? kc.save(data: try JSONEncoder().encode([revokedRec, activeSibling]), forAccount: account)
+        try kc.save(data: try JSONEncoder().encode([revokedRec, activeSibling]), forAccount: account)
 
         let store = TrustStore(keychain: kc, storageAccount: account)
         let trusted = await store.isDeviceTrusted(publicKeyHex: keyHex)
@@ -1212,5 +1212,75 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
 
         let stillQuarantined = await store.retrievePreSharedKey(forPeerId: id)
         XCTAssertNil(stillQuarantined)
+    }
+
+    func testQuarantinedRecordPersistsAcrossRestartAndClearsOnRePairing() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.quarantine.restart"
+        let store = TrustStore(keychain: kc, storageAccount: account)
+        let peer = makeSyntheticIdentity(displayName: "Phone", deviceType: .iPhone)
+        let id = UUID()
+        let pskAccount = "\(account).psk.\(id.uuidString)"
+        let psk1 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let psk2 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let psk3 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+
+        try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk1.hexString))
+
+        kc.failOnSaveAccount = account
+        kc.failOnUpdateAttempt[pskAccount] = 2
+        do {
+            try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk2.hexString))
+            XCTFail("Expected rollbackFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            XCTAssertEqual(err, .rollbackFailed(id))
+        }
+        kc.failOnUpdateAttempt.removeAll()
+        kc.failOnSaveAccount = nil
+
+        // Simulate full process restart: new TrustStore instance loading from same Keychain
+        let restartedStore = TrustStore(keychain: kc, storageAccount: account)
+        let pskAfterRestart = await restartedStore.retrievePreSharedKey(forPeerId: id)
+        XCTAssertNil(pskAfterRestart)
+
+        // Valid re-pairing clears quarantine and persists cleanly across subsequent restart
+        try await restartedStore.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk3.hexString))
+        let pskAfterRePair = await restartedStore.retrievePreSharedKey(forPeerId: id)
+        XCTAssertEqual(pskAfterRePair?.withUnsafeBytes { Data($0) }, psk3)
+
+        let restartedStore2 = TrustStore(keychain: kc, storageAccount: account)
+        let pskAfterSecondRestart = await restartedStore2.retrievePreSharedKey(forPeerId: id)
+        XCTAssertEqual(pskAfterSecondRestart?.withUnsafeBytes { Data($0) }, psk3)
+    }
+
+    func testDeletePreSharedKeyFailureIsObservableAndRetriesSafely() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.psk.delete.retry"
+        let store = TrustStore(keychain: kc, storageAccount: account)
+        let peer = makeSyntheticIdentity(displayName: "Revoked Peer", deviceType: .iPhone)
+        let id = UUID()
+        let pskAccount = "\(account).psk.\(id.uuidString)"
+        let psk1 = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+
+        try await store.addOrUpdate(TrustRecord(id: id, peer: peer, preSharedKeyHex: psk1.hexString))
+
+        kc.failOnDeleteAccount = pskAccount
+        try await store.revoke(id: id)
+
+        let pendingAfterRevoke = await store.pendingPSKDeletionIds()
+        XCTAssertTrue(pendingAfterRevoke.contains(id))
+        let directDeleteResult = await store.deletePreSharedKey(forPeerId: id)
+        XCTAssertFalse(directDeleteResult)
+        let blockedPSK = await store.retrievePreSharedKey(forPeerId: id)
+        XCTAssertNil(blockedPSK)
+
+        // Recover Keychain deletion and trigger another store save; pending orphaned PSK must be cleaned up
+        kc.failOnDeleteAccount = nil
+        let otherPeer = makeSyntheticIdentity(displayName: "Other Peer", deviceType: .mac)
+        try await store.addOrUpdate(TrustRecord(id: UUID(), peer: otherPeer, preSharedKeyHex: psk1.hexString))
+
+        let pendingAfterRetry = await store.pendingPSKDeletionIds()
+        XCTAssertTrue(pendingAfterRetry.isEmpty)
+        XCTAssertFalse(kc.contains(account: pskAccount))
     }
 }

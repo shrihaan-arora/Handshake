@@ -1,7 +1,7 @@
 # Handshake — Security Remediation Phase 1
 
-**Development Repository:** `/Users/SHREEHANARORA/dev/programs/Handshake-dev`  
-**Branch:** `security/phase-1-remediation` (from `main` @ `c0e543141a8b7001adfd539d58b6fb49b8de2efb`)  
+**Development Repository:** `/Users/SHREEHANARORA/dev/programs/Handshake-dev`
+**Branch:** `security/phase-1-remediation` (from `main` @ `c0e543141a8b7001adfd539d58b6fb49b8de2efb`)
 **Scope:** Phase 1 remediation of the two confirmed **HIGH**-severity findings plus PR #1 security review hardening:
 1. Pairwise master PSK exposure through `PairingCompletion`
 2. `TrustStore` duplicate-public-key revocation bypass
