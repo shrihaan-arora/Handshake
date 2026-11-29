@@ -1591,4 +1591,58 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
         XCTAssertTrue(pendingAfterSave.isEmpty)
         XCTAssertEqual(try kc.retrieve(forAccount: pskAccount), newData)
     }
+
+    func testRemoveAllPreservesMetadataDeletionAndSurvivesJournalCleanupFailureAcrossRestart() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.removeall.journal.fail"
+        let journalAccount = "\(account).psk_deletion_journal"
+        let store = TrustStore(keychain: kc, storageAccount: account)
+
+        // 1. Create a trusted peer and store its PSK
+        let peerId = UUID()
+        let peer = makeSyntheticIdentity(displayName: "Peer", deviceType: .iPhone)
+        let pskAccount = "\(account).psk.\(peerId.uuidString)"
+        let psk = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        try await store.addOrUpdate(TrustRecord(id: peerId, peer: peer, preSharedKeyHex: psk.hexString))
+
+        // 2. Cause PSK deletion to fail so its UUID enters the persistent deletion journal
+        kc.failOnDeleteAccount = pskAccount
+        try await store.revoke(id: peerId)
+        let pendingAfterRevoke = await store.pendingPSKDeletionIds()
+        XCTAssertEqual(pendingAfterRevoke, [peerId])
+        XCTAssertTrue(kc.contains(account: journalAccount))
+
+        // 3. Restore PSK deletion, but force deletion-journal cleanup to fail during removeAll()
+        kc.failOnDeleteAccount = journalAccount
+        do {
+            try await store.removeAll()
+            XCTFail("Expected deletionJournalPersistenceFailed")
+        } catch let err as TrustStore.TrustStoreError {
+            // 4. Verify removeAll() reports the journal failure
+            XCTAssertEqual(err, .deletionJournalPersistenceFailed)
+        }
+
+        // 5. Verify trust metadata remains deleted in memory and in Keychain
+        let inMemoryAfterRemoveAll = await store.allRecords()
+        XCTAssertTrue(inMemoryAfterRemoveAll.isEmpty)
+        XCTAssertFalse(kc.contains(account: account))
+        XCTAssertFalse(kc.contains(account: pskAccount))
+
+        // 6. Simulate application restart with a new TrustStore instance
+        let restartedStore = TrustStore(keychain: kc, storageAccount: account)
+
+        // 7. Verify the pending deletion journal entry survives
+        let recordsAfterRestart = await restartedStore.allRecords()
+        let pendingAfterRestart = await restartedStore.pendingPSKDeletionIds()
+        XCTAssertTrue(recordsAfterRestart.isEmpty)
+        XCTAssertEqual(pendingAfterRestart, [peerId])
+
+        // 8. Restore Keychain access and verify pending deletion retries and clears safely
+        kc.failOnDeleteAccount = nil
+        let cleared = await restartedStore.deletePreSharedKey(forPeerId: peerId)
+        XCTAssertTrue(cleared)
+        let pendingAfterCleanup = await restartedStore.pendingPSKDeletionIds()
+        XCTAssertTrue(pendingAfterCleanup.isEmpty)
+        XCTAssertFalse(kc.contains(account: journalAccount))
+    }
 }
