@@ -926,4 +926,83 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
         }
         XCTAssertEqual(execCount.get(), 1)
     }
+
+    func testHandshakeServerDirectEnvelopeWithValidAndIncorrectPSK() async throws {
+        let hostKC = InMemoryKeychainStore()
+        let clientKC = InMemoryKeychainStore()
+        let hostIdentity = try CryptoIdentity.createNew(
+            label: "direct.compat.host",
+            displayName: "Compat Mac",
+            deviceType: .mac,
+            modelIdentifier: "Mac15,3",
+            systemVersion: "15.0",
+            preferSecureEnclave: false,
+            keychain: hostKC
+        )
+        let clientIdentity = try CryptoIdentity.createNew(
+            label: "direct.compat.client",
+            displayName: "Compat iPhone",
+            deviceType: .iPhone,
+            modelIdentifier: "iPhone16,1",
+            systemVersion: "18.0",
+            preferSecureEnclave: false,
+            keychain: clientKC
+        )
+
+        let store = TrustStore(keychain: hostKC, storageAccount: "test.server.direct.compat")
+        let sharedPSKHex = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+        let wrongPSKHex = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+
+        try await store.addOrUpdate(TrustRecord(
+            id: UUID(),
+            peer: clientIdentity.identity,
+            isRevoked: false,
+            authorizedCapabilities: [.ping],
+            preSharedKeyHex: sharedPSKHex
+        ))
+
+        let port: UInt16 = 5914
+        let execCount = LockedCounter()
+        let server = HandshakeServer(
+            port: port,
+            serviceType: "_hs-test4._tcp",
+            hostIdentity: hostIdentity,
+            trustStore: store
+        ) { _, _ in
+            execCount.increment()
+            return .executed
+        }
+        try await server.start()
+        defer { Task { await server.stop() } }
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let client = HandshakeClient(clientIdentity: clientIdentity)
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
+
+        // Valid pairwise PSK with useFreshSession: false succeeds
+        let ack = try await client.sendCommand(
+            .ping,
+            to: endpoint,
+            trustedHostPublicKeyHex: hostIdentity.identity.publicKeyHex,
+            preSharedKeyHex: sharedPSKHex,
+            useFreshSession: false
+        )
+        XCTAssertEqual(ack.status, .executed)
+        XCTAssertEqual(execCount.get(), 1)
+
+        // Incorrect PSK with useFreshSession: false fails
+        do {
+            _ = try await client.sendCommand(
+                .ping,
+                to: endpoint,
+                trustedHostPublicKeyHex: hostIdentity.identity.publicKeyHex,
+                preSharedKeyHex: wrongPSKHex,
+                useFreshSession: false
+            )
+            XCTFail("Expected direct envelope with incorrect PSK to fail")
+        } catch {
+            // Expected rejection
+        }
+        XCTAssertEqual(execCount.get(), 1)
+    }
 }
