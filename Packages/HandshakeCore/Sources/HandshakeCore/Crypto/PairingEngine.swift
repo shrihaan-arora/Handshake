@@ -216,11 +216,13 @@ public actor HostPairingSession {
         )
         let persistedTrustRecord = try await trustStore.addOrUpdate(trustRecord)
 
+        var sanitizedCompletionRecord = persistedTrustRecord
+        sanitizedCompletionRecord.preSharedKeyHex = nil
         let completion = PairingCompletion(
             invitationId: invitation.id,
             isSuccessful: true,
             hostApprovalSignatureHex: hostApprovalSig.hexString,
-            establishedTrustRecord: persistedTrustRecord
+            establishedTrustRecord: sanitizedCompletionRecord
         )
 
         return (completion, persistedTrustRecord)

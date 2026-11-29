@@ -159,6 +159,11 @@ public enum BLEPacketFraming {
                 buffer.reserveCapacity(intLen)
                 expectedSeq = (seq + 1) & 0x3F
                 buffer.append(chunk.subdata(in: 5..<chunk.count))
+                if buffer.count > intLen {
+                    let rec = buffer.count
+                    resetUnlocked()
+                    throw FramingError.chunkExceedsDeclaredLength(declared: intLen, received: rec)
+                }
             } else {
                 guard let declared = declaredLength else {
                     // Orphan continuation chunk without a preceding start chunk

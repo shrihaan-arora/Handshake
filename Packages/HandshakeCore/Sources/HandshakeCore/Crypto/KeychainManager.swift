@@ -1,10 +1,18 @@
 import Foundation
 import Security
 
+/// Abstraction over Keychain storage to enable deterministic in-memory unit testing.
+public protocol KeychainStoring: Sendable {
+    func save(data: Data, forAccount account: String) throws
+    func retrieve(forAccount account: String) throws -> Data
+    func delete(account: String) throws
+    func contains(account: String) -> Bool
+}
+
 /// Secure, native Apple Keychain storage engine.
 /// Configured with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`
 /// to guarantee keys and tokens never leave the physical device via iCloud backups.
-public final class KeychainManager: Sendable {
+public final class KeychainManager: KeychainStoring, Sendable {
 
     public static let shared = KeychainManager()
 
@@ -37,16 +45,20 @@ public final class KeychainManager: Sendable {
     // MARK: - Generic Password / Data Storage
 
     /// Saves or updates raw data in the Keychain under the specified account key.
+    /// Attempts SecItemUpdate first and only calls SecItemAdd when the item does not exist,
+    /// avoiding destructive delete-then-add data loss on failure.
     public func save(data: Data, forAccount account: String) throws {
-        let query: [String: Any] = [
+        let searchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
         let attributesToUpdate: [String: Any] = [
-            kSecValueData as String: data
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
+
+        let updateStatus = SecItemUpdate(searchQuery as CFDictionary, attributesToUpdate as CFDictionary)
         if updateStatus == errSecSuccess {
             return
         }
@@ -54,19 +66,13 @@ public final class KeychainManager: Sendable {
             throw KeychainError.unexpectedStatus(updateStatus)
         }
 
-        // Add only when no item exists. Updating in place avoids the previous
-        // delete/add window that could erase trust metadata if a write failed.
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
+        var addQuery = searchQuery
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
-        let status = SecItemAdd(addQuery as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw KeychainError.unexpectedStatus(status)
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw KeychainError.unexpectedStatus(addStatus)
         }
     }
 

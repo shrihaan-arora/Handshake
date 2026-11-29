@@ -74,7 +74,7 @@ public final class CryptoIdentity: Sendable {
         deviceType: DeviceType,
         modelIdentifier: String = "AppleDevice",
         systemVersion: String = "17.0",
-        keychain: KeychainManager = .shared
+        keychain: any KeychainStoring = KeychainManager.shared
     ) throws -> CryptoIdentity {
         let privateKeyAccount = "\(label).privateKey"
         let metadataAccount = "\(label).metadata"
@@ -116,7 +116,7 @@ public final class CryptoIdentity: Sendable {
         modelIdentifier: String,
         systemVersion: String,
         preferSecureEnclave: Bool = true,
-        keychain: KeychainManager = .shared
+        keychain: any KeychainStoring = KeychainManager.shared
     ) throws -> CryptoIdentity {
         let privateKeyAccount = "\(label).privateKey"
         let metadataAccount = "\(label).metadata"

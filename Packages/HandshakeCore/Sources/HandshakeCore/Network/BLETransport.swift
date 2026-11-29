@@ -83,7 +83,13 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
 
     private let lock = NSLock()
     private let reassembler = BLEPacketFraming.Reassembler()
+    private var activeReassemblyCentralId: UUID? = nil
+    private var reassemblyLastChunkAt: Date? = nil
+    private let reassemblyTimeoutSeconds: TimeInterval = 10.0
     private var activeSession: EstablishedSession? = nil
+    private var seenSessionIds: [UUID: Date] = [:]
+    private var seenCommandIds: [UUID: Date] = [:]
+    private let replayCacheLimit: Int = 512
     private var pendingSleep: PendingSleep? = nil
     private var connectedCentral: CBCentral? = nil
     private var readyToUpdateContinuation: CheckedContinuation<Void, Never>? = nil
@@ -133,8 +139,14 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
         }
         isAdvertising = false
         reassembler.reset()
+        activeReassemblyCentralId = nil
+        reassemblyLastChunkAt = nil
         activeSession = nil
         pendingSleep = nil
+        connectedCentral = nil
+        let readyCont = readyToUpdateContinuation
+        readyToUpdateContinuation = nil
+        readyCont?.resume()
     }
 
     public var advertising: Bool {
@@ -179,10 +191,50 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
         return pendingSleep
     }
 
-    private func setCentral(_ central: CBCentral?) {
+    private func validateAndRecordReplayId(_ id: UUID, in cache: inout [UUID: Date], maxEntries: Int) -> Bool {
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-300)
+        cache = cache.filter { $0.value >= cutoff }
+        if cache[id] != nil {
+            return false
+        }
+        if cache.count >= maxEntries, let oldestKey = cache.min(by: { $0.value < $1.value })?.key {
+            cache.removeValue(forKey: oldestKey)
+        }
+        cache[id] = now
+        return true
+    }
+
+    private func validateAndRecordSessionId(_ sessionId: UUID) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        return validateAndRecordReplayId(sessionId, in: &seenSessionIds, maxEntries: replayCacheLimit)
+    }
+
+    private func validateAndRecordCommandId(_ commandId: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return validateAndRecordReplayId(commandId, in: &seenCommandIds, maxEntries: replayCacheLimit)
+    }
+
+    private func setCentral(_ central: CBCentral?) {
+        lock.lock()
+        let readyCont = (central == nil) ? readyToUpdateContinuation : nil
+        if central == nil {
+            readyToUpdateContinuation = nil
+            reassembler.reset()
+            activeReassemblyCentralId = nil
+            reassemblyLastChunkAt = nil
+        }
         connectedCentral = central
+        lock.unlock()
+        readyCont?.resume()
+    }
+
+    private func isCentralSubscribed() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return connectedCentral != nil && peripheralManager != nil && ackChar != nil
     }
 
     private func registerReadyContinuation(_ cont: CheckedContinuation<Void, Never>) {
@@ -323,8 +375,27 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
         for request in requests {
             if request.characteristic.uuid == BLEConstants.commandCharacteristicUUID, let data = request.value {
                 print("[BLEPeripheralHost] Received GATT write slice: \(data.count) bytes from central \(request.central.identifier)")
+                let now = Date()
+                lock.lock()
+                if let activeId = activeReassemblyCentralId,
+                   (activeId != request.central.identifier ||
+                    now.timeIntervalSince(reassemblyLastChunkAt ?? now) > reassemblyTimeoutSeconds) {
+                    reassembler.reset()
+                    activeReassemblyCentralId = nil
+                    reassemblyLastChunkAt = nil
+                }
+                if activeReassemblyCentralId == nil {
+                    activeReassemblyCentralId = request.central.identifier
+                }
+                reassemblyLastChunkAt = now
+                lock.unlock()
+
                 do {
                     if let completeFrame = try reassembler.processChunk(data) {
+                        lock.lock()
+                        activeReassemblyCentralId = nil
+                        reassemblyLastChunkAt = nil
+                        lock.unlock()
                         let central = request.central
                         print("[BLEPeripheralHost] Inbound BLE frame reassembled successfully: \(completeFrame.count) bytes")
                         Task {
@@ -333,6 +404,10 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                     }
                 } catch {
                     print("[BLEPeripheralHost] Framing error during chunk processing: \(error)")
+                    lock.lock()
+                    activeReassemblyCentralId = nil
+                    reassemblyLastChunkAt = nil
+                    lock.unlock()
                     reassembler.reset()
                 }
             }
@@ -343,15 +418,26 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
     // MARK: - Inbound Frame Dispatcher
 
     private func handleCompleteInboundFrame(_ rawData: Data, from central: CBCentral) async {
+        await processInboundFrame(rawData, fromCentralId: central.identifier) { [weak self] responseData in
+            guard let self else { return }
+            try await self.sendFramedResponse(responseData, to: central)
+        }
+    }
+
+    func processInboundFrame(
+        _ rawData: Data,
+        fromCentralId centralId: UUID,
+        respond: @escaping @Sendable (Data) async throws -> Void
+    ) async {
         // 1. SessionInitiation Handshake
         if let sessionInit = try? JSONDecoder().decode(SessionInitiation.self, from: rawData) {
-            await handleSessionInitiation(sessionInit, central: central)
+            await handleSessionInitiation(sessionInit, centralId: centralId, respond: respond)
             return
         }
 
         // 2. Encrypted CommandEnvelope
         if let envelope = try? JSONDecoder().decode(CommandEnvelope.self, from: rawData) {
-            await handleCommandEnvelope(envelope, central: central)
+            await handleCommandEnvelope(envelope, centralId: centralId, respond: respond)
             return
         }
 
@@ -364,18 +450,22 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
         // 4. PairingRequest. Its invitation ID must match the QR invitation
         // currently displayed on the Mac; BLE never supplies an invitation.
         if let pairingReq = try? JSONDecoder().decode(PairingRequest.self, from: rawData) {
-            await handlePairingRequest(pairingReq, central: central)
+            await handlePairingRequest(pairingReq, centralId: centralId, respond: respond)
             return
         }
 
         // 5. PairingConfirmation
         if let pairingConfirm = try? JSONDecoder().decode(PairingConfirmation.self, from: rawData) {
-            await handlePairingConfirmation(pairingConfirm, central: central)
+            await handlePairingConfirmation(pairingConfirm, respond: respond)
             return
         }
     }
 
-    private func handlePairingRequest(_ pairingReq: PairingRequest, central: CBCentral) async {
+    private func handlePairingRequest(
+        _ pairingReq: PairingRequest,
+        centralId: UUID,
+        respond: @escaping @Sendable (Data) async throws -> Void
+    ) async {
         guard let hostSession = getPairingSession() else {
             print("[BLEPeripheralHost] PairingRequest received but no active pairing session on Mac.")
             let rejection = CommandAcknowledgment(
@@ -384,7 +474,7 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                 hostIdentity: hostIdentity.identity
             )
             if let rejData = try? JSONEncoder().encode(rejection) {
-                try? await sendFramedResponse(rejData, to: central)
+                try? await respond(rejData)
             }
             return
         }
@@ -400,8 +490,8 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
 
             // 1. Send PairingResponse to client over BLE
             let respData = try JSONEncoder().encode(response)
-            try await sendFramedResponse(respData, to: central)
-            print("[BLEPeripheralHost] Dispatched PairingResponse to central \(central.identifier) over BLE")
+            try await respond(respData)
+            print("[BLEPeripheralHost] Dispatched PairingResponse to central \(centralId) over BLE")
 
             // 2. Concurrently invoke Mac bilateral approval handler
             if let handler = getPairingApprovalHandler() {
@@ -420,12 +510,15 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                 hostIdentity: hostIdentity.identity
             )
             if let rejData = try? JSONEncoder().encode(rejection) {
-                try? await sendFramedResponse(rejData, to: central)
+                try? await respond(rejData)
             }
         }
     }
 
-    private func handlePairingConfirmation(_ pairingConfirm: PairingConfirmation, central: CBCentral) async {
+    private func handlePairingConfirmation(
+        _ pairingConfirm: PairingConfirmation,
+        respond: @escaping @Sendable (Data) async throws -> Void
+    ) async {
         guard let hostSession = getPairingSession() else {
             print("[BLEPeripheralHost] PairingConfirmation received without active session.")
             return
@@ -439,7 +532,7 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                 hostApprovalSignatureHex: ""
             )
             if let compData = try? JSONEncoder().encode(failedComp) {
-                try? await sendFramedResponse(compData, to: central)
+                try? await respond(compData)
             }
             setActivePairingSession(nil)
             return
@@ -458,7 +551,7 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                 hostApprovalSignatureHex: ""
             )
             if let compData = try? JSONEncoder().encode(failedComp) {
-                try? await sendFramedResponse(compData, to: central)
+                try? await respond(compData)
             }
             setActivePairingSession(nil)
             return
@@ -467,7 +560,7 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
         do {
             let (completion, trustRecord) = try await hostSession.processConfirmation(pairingConfirm, trustStore: self.trustStore)
             let compData = try JSONEncoder().encode(completion)
-            try await sendFramedResponse(compData, to: central)
+            try await respond(compData)
             print("[BLEPeripheralHost] BLE Pairing completed successfully! TrustRecord pinned for \(trustRecord.peer.displayName)")
             _ = try? self.pairingEventRepository?.insert(PairingEventRecord(
                 peerDeviceId: trustRecord.peer.id.uuidString,
@@ -484,17 +577,28 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                 hostApprovalSignatureHex: ""
             )
             if let compData = try? JSONEncoder().encode(failedComp) {
-                try? await sendFramedResponse(compData, to: central)
+                try? await respond(compData)
             }
             setActivePairingSession(nil)
         }
     }
 
-    private func handleSessionInitiation(_ sessionInit: SessionInitiation, central: CBCentral) async {
+    private func handleSessionInitiation(
+        _ sessionInit: SessionInitiation,
+        centralId: UUID,
+        respond: @escaping @Sendable (Data) async throws -> Void
+    ) async {
         guard HandshakeTime.isTimestampValid(sessionInit.timestampMilliseconds) else { return }
+        guard validateAndRecordSessionId(sessionInit.id) else { return }
 
         guard let trustRecord = await trustStore.getRecord(publicKeyHex: sessionInit.clientIdentity.publicKeyHex),
-              !trustRecord.isRevoked else { return }
+              !trustRecord.isRevoked,
+              trustRecord.isActive else { return }
+
+        guard sessionInit.clientIdentity.publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                == trustRecord.peer.publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return
+        }
 
         guard let clientSigData = Data(hexString: sessionInit.signatureHex),
               CryptoIdentity.verify(
@@ -532,9 +636,10 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                 masterPSK: masterPSK
             )
 
+            // Bind session to canonical TrustRecord peer identity (not unpinned request fields)
             let establishedSession = EstablishedSession(
                 sessionId: sessionInit.id,
-                peer: sessionInit.clientIdentity,
+                peer: trustRecord.peer,
                 clientToHostKey: keys.clientToHostKey,
                 hostToClientKey: keys.hostToClientKey,
                 clientToHostNonceSalt: keys.clientNonceSalt,
@@ -553,10 +658,10 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
             )
 
             let respData = try JSONEncoder().encode(response)
-            try await sendFramedResponse(respData, to: central)
+            try await respond(respData)
 
             _ = try? self.deviceSessionRepository?.insert(DeviceSessionRecord(
-                peerDeviceId: sessionInit.clientIdentity.id.uuidString,
+                peerDeviceId: trustRecord.peer.id.uuidString,
                 sessionStartedAt: DatabaseManager.iso8601String(),
                 status: "active_ble"
             ))
@@ -565,7 +670,11 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
         }
     }
 
-    private func handleCommandEnvelope(_ envelope: CommandEnvelope, central: CBCentral) async {
+    private func handleCommandEnvelope(
+        _ envelope: CommandEnvelope,
+        centralId: UUID,
+        respond: @escaping @Sendable (Data) async throws -> Void
+    ) async {
         guard let session = getSession(), !session.isExpired() else { return }
 
         do {
@@ -573,12 +682,72 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                 envelope: envelope,
                 sessionKey: session.clientToHostKey,
                 trustedSenderPublicKeyHex: session.peer.publicKeyHex,
+                expectedRecipientPublicKeyHex: hostIdentity.identity.publicKeyHex,
                 sequenceCounter: session.incomingSequenceCounter,
                 expectedNonceSalt: session.clientToHostNonceSalt
             )
 
+            guard validateAndRecordCommandId(message.id) else {
+                let placeholder = CommandAcknowledgment(
+                    commandId: message.id,
+                    status: .rejected("Duplicate command request ID rejected."),
+                    hostIdentity: hostIdentity.identity
+                )
+                let sig = try hostIdentity.sign(data: placeholder.signablePayload)
+                let rejection = CommandAcknowledgment(
+                    commandId: message.id,
+                    status: placeholder.status,
+                    timestampMilliseconds: placeholder.timestampMilliseconds,
+                    hostIdentity: hostIdentity.identity,
+                    signatureHex: sig.hexString
+                )
+                if let rejData = try? JSONEncoder().encode(rejection) {
+                    try? await respond(rejData)
+                }
+                return
+            }
+
             guard let trustRecord = await trustStore.getRecord(publicKeyHex: session.peer.publicKeyHex),
-                  trustRecord.authorizedCapabilities.contains(message.command) else {
+                  !trustRecord.isRevoked,
+                  trustRecord.isActive,
+                  await trustStore.retrievePreSharedKey(forPeerId: trustRecord.id) != nil else {
+                setSession(nil)
+                let placeholder = CommandAcknowledgment(
+                    commandId: message.id,
+                    status: .rejected("Device trust has been revoked or key is missing."),
+                    hostIdentity: hostIdentity.identity
+                )
+                let sig = try hostIdentity.sign(data: placeholder.signablePayload)
+                let rejection = CommandAcknowledgment(
+                    commandId: message.id,
+                    status: placeholder.status,
+                    timestampMilliseconds: placeholder.timestampMilliseconds,
+                    hostIdentity: hostIdentity.identity,
+                    signatureHex: sig.hexString
+                )
+                if let rejData = try? JSONEncoder().encode(rejection) {
+                    try? await respond(rejData)
+                }
+                return
+            }
+
+            guard trustRecord.authorizedCapabilities.contains(message.command) else {
+                let placeholder = CommandAcknowledgment(
+                    commandId: message.id,
+                    status: .rejected("Command \(message.command.displayName) not authorized for this device."),
+                    hostIdentity: hostIdentity.identity
+                )
+                let sig = try hostIdentity.sign(data: placeholder.signablePayload)
+                let rejection = CommandAcknowledgment(
+                    commandId: message.id,
+                    status: placeholder.status,
+                    timestampMilliseconds: placeholder.timestampMilliseconds,
+                    hostIdentity: hostIdentity.identity,
+                    signatureHex: sig.hexString
+                )
+                if let rejData = try? JSONEncoder().encode(rejection) {
+                    try? await respond(rejData)
+                }
                 return
             }
 
@@ -596,7 +765,7 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
             )
 
             let ackData = try JSONEncoder().encode(ack)
-            try await sendFramedResponse(ackData, to: central)
+            try await respond(ackData)
 
             _ = try? self.commandLogRepository?.insert(CommandLogRecord(
                 requestId: message.id.uuidString,
@@ -625,8 +794,10 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
     }
 
     private func handleCommandReceipt(_ receipt: CommandReceipt) async {
-        guard let session = getSession(),
-              receipt.clientIdentity.publicKeyHex == session.peer.publicKeyHex else { return }
+        guard let session = getSession(), !session.isExpired(),
+              HandshakeTime.isTimestampValid(receipt.timestampMilliseconds),
+              receipt.clientIdentity.publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                == session.peer.publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return }
         guard let sigData = Data(hexString: receipt.signatureHex),
               CryptoIdentity.verify(
                 signatureRaw: sigData,
@@ -690,8 +861,14 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
         for chunk in chunks {
             var sent = manager.updateValue(chunk, for: ackChar, onSubscribedCentrals: [central])
             while !sent {
+                guard isCentralSubscribed() else {
+                    throw BLETransportError.disconnected
+                }
                 await withCheckedContinuation { cont in
                     self.registerReadyContinuation(cont)
+                }
+                guard isCentralSubscribed() else {
+                    throw BLETransportError.disconnected
                 }
                 sent = manager.updateValue(chunk, for: ackChar, onSubscribedCentrals: [central])
             }
@@ -1095,6 +1272,13 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 setWriteContinuation(continuation)
                 peripheral.writeValue(chunk, for: char, type: .withResponse)
+
+                queue.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+                    guard let self = self else { return }
+                    if let cont = self.takeWriteContinuation() {
+                        cont.resume(throwing: BLETransportError.timeout)
+                    }
+                }
             }
         }
     }
@@ -1122,25 +1306,45 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
         useFreshSession: Bool = true,
         onStateChange: (@Sendable (ConnectionState) -> Void)? = nil
     ) async throws -> CommandAcknowledgment {
+        let channel = makeTransportChannel()
+        return try await sendCommandOverChannel(
+            commandType,
+            channel: channel,
+            trustedHost: trustedHost,
+            preSharedKeyHex: preSharedKeyHex,
+            masterPSK: masterPSK,
+            useFreshSession: useFreshSession,
+            onStateChange: onStateChange
+        )
+    }
+
+    func sendCommandOverChannel(
+        _ commandType: CommandType,
+        channel: HandshakeFramedTransport,
+        trustedHost: DeviceIdentity,
+        preSharedKeyHex: String? = nil,
+        masterPSK: SymmetricKey? = nil,
+        useFreshSession: Bool = true,
+        onStateChange: (@Sendable (ConnectionState) -> Void)? = nil
+    ) async throws -> CommandAcknowledgment {
         onStateChange?(.connectingSecurely)
 
-        let channel = makeTransportChannel()
+        // 1. Resolve pairwise master PSK (never derive from public keys)
+        let resolvedMasterPSK: SymmetricKey?
+        if let masterPSK {
+            resolvedMasterPSK = masterPSK
+        } else if let hex = preSharedKeyHex, let pskData = Data(hexString: hex), pskData.count == 32 {
+            resolvedMasterPSK = SymmetricKey(data: pskData)
+        } else {
+            resolvedMasterPSK = nil
+        }
 
-        // 1. Session handshake
+        // 2. Session handshake or direct directional PSK
         onStateChange?(.verifyingDevice)
         let sessionKey: SymmetricKey
         let nonceSalt: Data?
 
         if useFreshSession {
-            let resolvedMasterPSK: SymmetricKey?
-            if let masterPSK {
-                resolvedMasterPSK = masterPSK
-            } else if let hex = preSharedKeyHex, let pskData = Data(hexString: hex), pskData.count == 32 {
-                resolvedMasterPSK = SymmetricKey(data: pskData)
-            } else {
-                resolvedMasterPSK = nil
-            }
-
             let session = try await performBLESharesSessionHandshake(
                 channel: channel,
                 trustedHostPublicKeyHex: trustedHost.publicKeyHex,
@@ -1150,11 +1354,14 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
             nonceSalt = session.clientToHostNonceSalt
             onStateChange?(.connected(transport: .bluetoothLE, peer: session.peer))
         } else {
-            sessionKey = try SecureChannel.resolveSessionKey(preSharedKeyHex: preSharedKeyHex, role: .clientToHost)
+            guard let directPSK = resolvedMasterPSK else {
+                throw SecureChannel.ChannelError.missingPreSharedKey
+            }
+            sessionKey = SecureChannel.deriveDirectionalKey(from: directPSK, role: .clientToHost)
             nonceSalt = nil
         }
 
-        // 2. Prepare & seal CommandMessage
+        // 3. Prepare & seal CommandMessage
         let commandMessage = CommandMessage(command: commandType, timestamp: Date(), validityWindowSeconds: 30.0)
         let seq = await sequenceCounter.nextOutgoing()
         let envelope = try SecureChannel.seal(
@@ -1166,29 +1373,35 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
             nonceSalt: nonceSalt
         )
 
-        // 3. Transmit envelope
+        // 4. Transmit envelope
         onStateChange?(.sendingCommand(commandType))
         let envelopeData = try JSONEncoder().encode(envelope)
         try await channel.send(frameData: envelopeData)
 
         onStateChange?(.executingCommand(commandType))
 
-        // 4. Await signed acknowledgment
+        // 5. Await signed acknowledgment
         let ackData = try await channel.receive(timeoutSeconds: 8.0)
         let ack = try JSONDecoder().decode(CommandAcknowledgment.self, from: ackData)
 
-        // 5. Verify host signature
-        guard let sigData = Data(hexString: ack.signatureHex),
+        // 6. Verify acknowledgment commandId, freshness, pinned host key, and ECDSA signature
+        let expectedHostKey = trustedHost.publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ackHostKey = ack.hostIdentity.publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        guard ack.commandId == commandMessage.id,
+              HandshakeTime.isTimestampValid(ack.timestampMilliseconds),
+              ackHostKey == expectedHostKey,
+              let sigData = Data(hexString: ack.signatureHex),
               CryptoIdentity.verify(
                 signatureRaw: sigData,
                 for: ack.signablePayload,
-                publicKeyHex: ack.hostIdentity.publicKeyHex
+                publicKeyHex: trustedHost.publicKeyHex
               ) else {
             onStateChange?(.commandFailed(reason: "Invalid Mac cryptographic signature over BLE"))
             throw BLETransportError.invalidAcknowledgment
         }
 
-        // 6. Two-stage Sleep Handshake
+        // 7. Two-stage Sleep Handshake
         if commandType == .sleep && ack.status == .accepted {
             let receiptPlaceholder = CommandReceipt(commandId: commandMessage.id, clientIdentity: clientIdentity.identity)
             let sig = try clientIdentity.sign(data: receiptPlaceholder.signablePayload)
@@ -1202,9 +1415,19 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
             try await channel.send(frameData: receiptData)
         }
 
-        onStateChange?(.commandCompleted(commandType))
-        onStateChange?(.commandAccepted(commandType))
-        return ack
+        // 8. Mirror TCP command status semantics
+        switch ack.status {
+        case .received, .authenticated, .authorized, .accepted, .sleepRequestIssued, .physicalSleepObserved, .executed:
+            onStateChange?(.commandCompleted(commandType))
+            onStateChange?(.commandAccepted(commandType))
+            return ack
+        case .rejected(let reason):
+            onStateChange?(.commandFailed(reason: reason))
+            throw HandshakeClient.ClientError.commandRejected(reason)
+        case .failed(let reason):
+            onStateChange?(.commandFailed(reason: reason))
+            throw HandshakeClient.ClientError.executionFailed(reason)
+        }
     }
 
     private func performBLESharesSessionHandshake(
@@ -1240,11 +1463,13 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
         let respData = try await channel.receive(timeoutSeconds: 5.0)
         let sessionResp = try JSONDecoder().decode(SessionResponse.self, from: respData)
 
-        guard sessionResp.id == sessionId else {
-            throw HandshakeClient.ClientError.invalidAcknowledgment
-        }
+        let expectedHostKey = trustedHostPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let respHostKey = sessionResp.hostIdentity.publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        guard let hostSigData = Data(hexString: sessionResp.signatureHex),
+        guard sessionResp.id == sessionId,
+              HandshakeTime.isTimestampValid(sessionResp.timestampMilliseconds),
+              respHostKey == expectedHostKey,
+              let hostSigData = Data(hexString: sessionResp.signatureHex),
               CryptoIdentity.verify(
                 signatureRaw: hostSigData,
                 for: sessionResp.signablePayload,
@@ -1280,15 +1505,31 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
     }
 
     public func disconnect() {
+        let scanCont = takeScanContinuation()
+        let connectCont = takeConnectContinuation()
+        let charCont = takeCharDiscoveryContinuation()
+        let notifyCont = takeNotifyContinuation()
+        let writeCont = takeWriteContinuation()
+        let frameCont = takeFrameContinuation()
+
         lock.lock()
-        defer { lock.unlock() }
-        if let p = connectedPeripheral, let cm = centralManager {
-            cm.cancelPeripheralConnection(p)
-        }
+        let p = connectedPeripheral
+        let cm = centralManager
         connectedPeripheral = nil
         commandChar = nil
         ackChar = nil
         reassembler.reset()
+        lock.unlock()
+
+        if let p, let cm {
+            cm.cancelPeripheralConnection(p)
+        }
+        scanCont?.resume(throwing: BLETransportError.disconnected)
+        connectCont?.resume(throwing: BLETransportError.disconnected)
+        charCont?.resume(throwing: BLETransportError.disconnected)
+        notifyCont?.resume(throwing: BLETransportError.disconnected)
+        writeCont?.resume(throwing: BLETransportError.disconnected)
+        frameCont?.resume(throwing: BLETransportError.disconnected)
     }
 
     // MARK: - CBCentralManagerDelegate
@@ -1322,14 +1563,20 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
 
     public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         print("[BLECentralClient] Peripheral disconnected: \(peripheral.identifier), error=\(String(describing: error))")
-        let cont = takeFrameContinuation()
+        let charCont = takeCharDiscoveryContinuation()
+        let notifyCont = takeNotifyContinuation()
+        let writeCont = takeWriteContinuation()
+        let frameCont = takeFrameContinuation()
         lock.lock()
         connectedPeripheral = nil
         commandChar = nil
         ackChar = nil
         reassembler.reset()
         lock.unlock()
-        cont?.resume(throwing: BLETransportError.disconnected)
+        charCont?.resume(throwing: BLETransportError.disconnected)
+        notifyCont?.resume(throwing: BLETransportError.disconnected)
+        writeCont?.resume(throwing: BLETransportError.disconnected)
+        frameCont?.resume(throwing: BLETransportError.disconnected)
     }
 
     // MARK: - CBPeripheralDelegate

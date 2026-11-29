@@ -58,15 +58,20 @@ Handshake/
 
 ## Building & Testing
 
+### Clone Repository
+```bash
+git clone https://github.com/shrihaan-arora/Handshake.git
+cd Handshake
+```
+
 ### Test HandshakeCore (Shared Package)
 ```bash
-cd Packages/HandshakeCore
-swift test
+swift test --package-path Packages/HandshakeCore
 ```
 
 ### Build macOS Host Companion
 ```bash
-xcodebuild -project Handshake.xcodeproj -scheme Handshake-macOS build
+xcodebuild -project Handshake.xcodeproj -scheme Handshake-macOS -destination 'platform=macOS' build
 ```
 
 ### Build iOS Client Application
@@ -84,4 +89,5 @@ xcodebuild -project Handshake.xcodeproj -scheme Handshake-iOS -destination 'gene
 - **Phase 4: SQLite Audit Database, Command History & Multi-Stage Pairing Diagnostics** — Completed
 - **Phase 5: Visual Identity (AppIcon Assets), Root-Layer Camera Preview & Reliability Telemetry** — Completed
 - **Phase 6: V1 Simplification & macOS App Icon Integration** — Completed (Sleep Mac streamlined as sole primary action; Lock Screen isolated; native 1024px AppIcon.icns in Dock & Finder).
-- **Automated Verification:** 161 unit, integration, and adversarial tests passing with 0 failures.
+- **Phase 7: Phase 1 Security Remediation & BLE Hardening** — Completed (PSK exclusion from `TrustRecord` JSON, Keychain update atomicity, persistent PSK deletion journal & rollback quarantine, and BLE recipient/ack pinning; see `SECURITY-REMEDIATION-PHASE-1.md`).
+- **Automated Verification:** 222 unit, integration, and adversarial tests passing across `HandshakeCoreTests` with 0 failures.

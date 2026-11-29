@@ -187,7 +187,7 @@ public struct BLEPairingView: View {
                     .tint(.blue)
 
                 VStack(spacing: 4) {
-                    Text(viewModel.blePairingStage.stageLabel)
+                    Text(viewModel.blePairingStage.title)
                         .font(.headline)
 
                     if let host = viewModel.selectedBLEHost {

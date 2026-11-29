@@ -157,7 +157,7 @@ public struct ConnectionDiagnosticsView: View {
         case .disconnected:
             return "Idle. Reconnects on-demand when commands are dispatched."
         default:
-            return "Status: \(viewModel.connectionState.statusLabel)"
+            return "Status: \(viewModel.connectionState.statusTitle)"
         }
     }
 

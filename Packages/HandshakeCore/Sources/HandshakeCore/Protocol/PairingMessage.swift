@@ -114,6 +114,11 @@ public struct PairingCompletion: Codable, Sendable, Equatable {
         self.invitationId = invitationId
         self.isSuccessful = isSuccessful
         self.hostApprovalSignatureHex = hostApprovalSignatureHex
-        self.establishedTrustRecord = establishedTrustRecord
+        if var sanitized = establishedTrustRecord {
+            sanitized.preSharedKeyHex = nil
+            self.establishedTrustRecord = sanitized
+        } else {
+            self.establishedTrustRecord = nil
+        }
     }
 }

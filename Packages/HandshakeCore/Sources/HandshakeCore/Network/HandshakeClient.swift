@@ -499,6 +499,16 @@ public final class HandshakeClient: Sendable {
 
     // MARK: - Dual-Transport Automatic Fallback
 
+    typealias BLECommandExecutor = @Sendable (
+        CommandType,
+        DeviceIdentity,
+        String?,
+        SymmetricKey?,
+        Bool,
+        TimeInterval,
+        (@Sendable (ConnectionState) -> Void)?
+    ) async throws -> CommandAcknowledgment
+
     /// Executes an authenticated command using local Wi-Fi first, falling back automatically
     /// to Bluetooth Low Energy when the devices are on different Wi-Fi networks or local discovery times out.
     public func executeCommandWithFallback(
@@ -510,6 +520,30 @@ public final class HandshakeClient: Sendable {
         wiFiTimeoutSeconds: TimeInterval = 2.5,
         bleTimeoutSeconds: TimeInterval = 5.0,
         onStateChange: (@Sendable (ConnectionState) -> Void)? = nil
+    ) async throws -> (acknowledgment: CommandAcknowledgment, transport: TransportType) {
+        try await executeCommandWithFallback(
+            commandType,
+            to: targetMac,
+            preSharedKeyHex: preSharedKeyHex,
+            masterPSK: masterPSK,
+            useFreshSession: useFreshSession,
+            wiFiTimeoutSeconds: wiFiTimeoutSeconds,
+            bleTimeoutSeconds: bleTimeoutSeconds,
+            onStateChange: onStateChange,
+            bleCommandExecutor: nil
+        )
+    }
+
+    func executeCommandWithFallback(
+        _ commandType: CommandType,
+        to targetMac: DeviceIdentity,
+        preSharedKeyHex: String? = nil,
+        masterPSK: SymmetricKey? = nil,
+        useFreshSession: Bool = true,
+        wiFiTimeoutSeconds: TimeInterval = 2.5,
+        bleTimeoutSeconds: TimeInterval = 5.0,
+        onStateChange: (@Sendable (ConnectionState) -> Void)? = nil,
+        bleCommandExecutor: BLECommandExecutor?
     ) async throws -> (acknowledgment: CommandAcknowledgment, transport: TransportType) {
         // 1. Preferred local TCP transport
         onStateChange?(.connecting(transport: .localWiFi))
@@ -546,6 +580,26 @@ public final class HandshakeClient: Sendable {
 
         // 2. Automatic Bluetooth LE Fallback
         onStateChange?(.connecting(transport: .bluetoothLE))
+        if let bleCommandExecutor {
+            do {
+                let ack = try await bleCommandExecutor(
+                    commandType,
+                    targetMac,
+                    preSharedKeyHex,
+                    masterPSK,
+                    useFreshSession,
+                    bleTimeoutSeconds,
+                    onStateChange
+                )
+                return (ack, .bluetoothLE)
+            } catch let error as ClientError {
+                throw error
+            } catch {
+                let reason = "Wi-Fi was unavailable and BLE connection failed: \(error.localizedDescription)"
+                onStateChange?(.connectionFailed(reason: reason))
+                throw ClientError.connectionFailed(reason)
+            }
+        }
         let bleClient = BLECentralClient(clientIdentity: clientIdentity, sequenceCounter: sequenceCounter)
         defer {
             bleClient.disconnect()

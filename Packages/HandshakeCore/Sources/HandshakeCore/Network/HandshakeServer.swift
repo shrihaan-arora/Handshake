@@ -500,7 +500,7 @@ public actor HandshakeServer {
                             break
                         }
 
-                        guard !trustRecord.isRevoked else {
+                        guard !trustRecord.isRevoked, trustRecord.isActive else {
                             try await sendRejection(
                                 commandId: sessionInit.id,
                                 peerDeviceId: trustRecord.peer.id.uuidString,
@@ -603,7 +603,7 @@ public actor HandshakeServer {
                         break
                     }
 
-                    guard !trustRecord.isRevoked else {
+                    guard !trustRecord.isRevoked, trustRecord.isActive else {
                         try await sendRejection(
                             commandId: envelope.id,
                             peerDeviceId: trustRecord.peer.id.uuidString,
@@ -647,24 +647,18 @@ public actor HandshakeServer {
                         expectedNonceSalt = session.clientToHostNonceSalt
                         sequenceCounter = session.incomingSequenceCounter
                     } else {
-                        let masterPSK = await trustStore.retrievePreSharedKey(forPeerId: trustRecord.id)
-                        let pskHex = masterPSK?.withUnsafeBytes { Data($0).hexString } ?? trustRecord.preSharedKeyHex
-                        do {
-                            sessionKey = try SecureChannel.resolveSessionKey(
-                                preSharedKeyHex: pskHex,
-                                role: .clientToHost
-                            )
-                        } catch {
+                        guard let masterPSK = await trustStore.retrievePreSharedKey(forPeerId: trustRecord.id) else {
                             try await sendRejection(
                                 commandId: envelope.id,
                                 peerDeviceId: trustRecord.peer.id.uuidString,
                                 peerDeviceName: trustRecord.peer.displayName,
-                                commandType: "UNKNOWN",
-                                reason: "Authentication failed: Missing or invalid pre-shared key.",
+                                commandType: "ENCRYPTED_COMMAND",
+                                reason: "Authentication failed: Missing or invalid pre-shared key. Establish an authenticated session or re-pair.",
                                 over: connection
                             )
                             break
                         }
+                        sessionKey = SecureChannel.deriveDirectionalKey(from: masterPSK, role: .clientToHost)
                         expectedNonceSalt = nil
                         sequenceCounter = self.counter(for: trustRecord.peer.publicKeyHex)
                     }
@@ -675,6 +669,7 @@ public actor HandshakeServer {
                             envelope: envelope,
                             sessionKey: sessionKey,
                             trustedSenderPublicKeyHex: trustRecord.peer.publicKeyHex,
+                            expectedRecipientPublicKeyHex: hostIdentity.identity.publicKeyHex,
                             sequenceCounter: sequenceCounter,
                             expectedNonceSalt: expectedNonceSalt
                         )

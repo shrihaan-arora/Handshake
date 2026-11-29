@@ -86,9 +86,11 @@ public final class DashboardViewModel: ObservableObject {
             self.client = HandshakeClient(clientIdentity: identity, sequenceCounter: sequenceCounter)
 
             let records = await trustStore.allRecords()
-            if let activeRecord = records.first(where: { !$0.isRevoked }) {
-                self.activeTrustRecord = activeRecord
-                self.pairedMac = activeRecord.peer
+            if let candidate = records.first(where: { $0.isActive }),
+               let verifiedActive = await trustStore.getRecord(publicKeyHex: candidate.peer.publicKeyHex),
+               verifiedActive.isActive {
+                self.activeTrustRecord = verifiedActive
+                self.pairedMac = verifiedActive.peer
                 self.securityStatus = SecurityStatus(
                     trustLevel: .paired,
                     isHardwareBacked: identity.isHardwareBacked,

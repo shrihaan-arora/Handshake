@@ -18,6 +18,7 @@ public enum SecureChannel {
         case encodingFailed
         case decodingFailed
         case missingPreSharedKey
+        case recipientMismatch
 
         public var errorDescription: String? {
             switch self {
@@ -39,6 +40,8 @@ public enum SecureChannel {
                 return "Failed to deserialize decrypted command payload."
             case .missingPreSharedKey:
                 return "Pre-shared key is missing or invalid. Secure session key derivation failed."
+            case .recipientMismatch:
+                return "Command envelope recipient identity does not match this host."
             }
         }
     }
@@ -200,6 +203,7 @@ public enum SecureChannel {
         envelope: CommandEnvelope,
         sessionKey: SymmetricKey,
         trustedSenderPublicKeyHex: String,
+        expectedRecipientPublicKeyHex: String? = nil,
         sequenceCounter: SequenceCounter,
         expectedNonceSalt: Data? = nil,
         referenceTime: Date = Date()
@@ -224,8 +228,15 @@ public enum SecureChannel {
         }
 
         // 4. Verify sender identity matches expected peer
-        guard envelope.senderPublicKeyHex.lowercased() == trustedSenderPublicKeyHex.lowercased() else {
+        guard envelope.senderPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trustedSenderPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
             throw ChannelError.signatureVerificationFailed
+        }
+
+        // 4b. Verify recipient identity matches expected host when provided
+        if let expectedRecipient = expectedRecipientPublicKeyHex {
+            guard envelope.recipientPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == expectedRecipient.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+                throw ChannelError.recipientMismatch
+            }
         }
 
         // 5. Verify digital signature over (AAD || Ciphertext || AuthTag)
