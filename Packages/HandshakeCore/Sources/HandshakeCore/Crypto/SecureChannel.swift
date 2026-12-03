@@ -174,6 +174,8 @@ public enum SecureChannel {
         let ciphertextData = sealedBox.ciphertext
         let authTagData = sealedBox.tag
 
+        print("[SecureDiag][Seal] envelopeId=\(envelopeId.uuidString.prefix(8)) seq=\(sequenceNumber) nonceLen=\(nonceData.count)B(hex) aadLen=\(aad.count)B ctLen=\(ciphertextData.count)B tagLen=\(authTagData.count)B deterministicNonce=\(nonceSalt != nil)")
+
         // Digital signature over SHA-256 of (AAD || Ciphertext || AuthTag)
         var signableBuffer = aad
         signableBuffer.append(ciphertextData)
@@ -250,6 +252,7 @@ public enum SecureChannel {
         if let salt = expectedNonceSalt {
             let expectedNonce = makeDeterministicNonce(salt: salt, sequenceNumber: envelope.sequenceNumber)
             guard Data(expectedNonce) == nonceData else {
+                print("[SecureDiag][Open] FAILED deterministic nonce salt mismatch envelopeId=\(envelope.id.uuidString.prefix(8)) seq=\(envelope.sequenceNumber) nonceLen=\(nonceData.count)B saltLen=\(salt.count)B")
                 throw ChannelError.decryptionFailed
             }
         }
@@ -283,7 +286,9 @@ public enum SecureChannel {
         let decryptedData: Data
         do {
             decryptedData = try AES.GCM.open(sealedBox, using: sessionKey, authenticating: aad)
+            print("[SecureDiag][Open] OK envelopeId=\(envelope.id.uuidString.prefix(8)) seq=\(envelope.sequenceNumber) nonceLen=\(nonceData.count)B(hex) aadLen=\(aad.count)B ctLen=\(ciphertextData.count)B tagLen=\(authTagData.count)B")
         } catch {
+            print("[SecureDiag][Open] FAILED AES.GCM.open envelopeId=\(envelope.id.uuidString.prefix(8)) seq=\(envelope.sequenceNumber) nonceLen=\(nonceData.count)B aadLen=\(aad.count)B ctLen=\(ciphertextData.count)B tagLen=\(authTagData.count)B")
             throw ChannelError.decryptionFailed
         }
 

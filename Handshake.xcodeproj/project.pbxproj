@@ -24,6 +24,8 @@
 		718E07E3F2CD92240596D5EF /* SecurityAuditView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81AD80EC33C860F22C1853B9 /* SecurityAuditView.swift */; };
 		BD9E5A8839388E598F70C767 /* DashboardViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D947704831C92065C6E978CA /* DashboardViewModel.swift */; };
 		EA08B9B12B902841058E1345 /* iPhoneDashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FC4C1BF7C2A23EF38FE5D2F /* iPhoneDashboardView.swift */; };
+		A8EBCC2B8A2C9E167CEF8D95 /* KeyboardModeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E2C42C8ACB4FA4F54FA4DF7 /* KeyboardModeView.swift */; };
+		56427F63944EF8C7087F1E38 /* NativeKeyboardInputView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8074C81912CA07E08FAE246 /* NativeKeyboardInputView.swift */; };
 		318D11E2E3717147242D0BF9 /* MacCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1F48EDBE818D2B224CADFF8 /* MacCard.swift */; };
 		CA0DBC0AF03567B18EFE0079 /* MacTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DE3AAEAC769D52A7B8A176D /* MacTheme.swift */; };
 		579B3C81559C3D9D125CA532 /* HandshakeMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83EE21ACC80B60EAA570DDF0 /* HandshakeMacApp.swift */; };
@@ -54,6 +56,8 @@
 		81AD80EC33C860F22C1853B9 /* SecurityAuditView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Security/SecurityAuditView.swift"; sourceTree = "<group>"; };
 		D947704831C92065C6E978CA /* DashboardViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Dashboard/DashboardViewModel.swift"; sourceTree = "<group>"; };
 		8FC4C1BF7C2A23EF38FE5D2F /* iPhoneDashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Dashboard/iPhoneDashboardView.swift"; sourceTree = "<group>"; };
+		6E2C42C8ACB4FA4F54FA4DF7 /* KeyboardModeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Keyboard/KeyboardModeView.swift"; sourceTree = "<group>"; };
+		B8074C81912CA07E08FAE246 /* NativeKeyboardInputView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-iOS/Features/Keyboard/NativeKeyboardInputView.swift"; sourceTree = "<group>"; };
 		D1F48EDBE818D2B224CADFF8 /* MacCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-macOS/DesignSystem/MacCard.swift"; sourceTree = "<group>"; };
 		4DE3AAEAC769D52A7B8A176D /* MacTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-macOS/DesignSystem/MacTheme.swift"; sourceTree = "<group>"; };
 		83EE21ACC80B60EAA570DDF0 /* HandshakeMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Applications/Handshake-macOS/App/HandshakeMacApp.swift"; sourceTree = "<group>"; };
@@ -118,6 +122,8 @@
 				81AD80EC33C860F22C1853B9 /* SecurityAuditView.swift */,
 				D947704831C92065C6E978CA /* DashboardViewModel.swift */,
 				8FC4C1BF7C2A23EF38FE5D2F /* iPhoneDashboardView.swift */,
+				6E2C42C8ACB4FA4F54FA4DF7 /* KeyboardModeView.swift */,
+				B8074C81912CA07E08FAE246 /* NativeKeyboardInputView.swift */,
 				54B0FD91135BBAD54649EA3E /* Assets.xcassets */,
 			);
 			name = "Handshake-iOS";
@@ -282,6 +288,8 @@
 				718E07E3F2CD92240596D5EF /* SecurityAuditView.swift in Sources */,
 				BD9E5A8839388E598F70C767 /* DashboardViewModel.swift in Sources */,
 				EA08B9B12B902841058E1345 /* iPhoneDashboardView.swift in Sources */,
+				A8EBCC2B8A2C9E167CEF8D95 /* KeyboardModeView.swift in Sources */,
+				56427F63944EF8C7087F1E38 /* NativeKeyboardInputView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -445,9 +453,10 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "Applications/Handshake-macOS/Resources/Handshake-macOS.entitlements";
-				CODE_SIGN_IDENTITY = "-";
-				CODE_SIGN_STYLE = Manual;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = DW8DPY9ALB;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Applications/Handshake-macOS/Resources/Info.plist";
@@ -471,9 +480,10 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "Applications/Handshake-macOS/Resources/Handshake-macOS.entitlements";
-				CODE_SIGN_IDENTITY = "-";
-				CODE_SIGN_STYLE = Manual;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = DW8DPY9ALB;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Applications/Handshake-macOS/Resources/Info.plist";

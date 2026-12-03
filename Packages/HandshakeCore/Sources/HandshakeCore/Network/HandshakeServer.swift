@@ -279,7 +279,8 @@ public actor HandshakeServer {
             print("[\(ts)][HandshakePairing][Server] Inbound connection path: status=\(path.status), interfaces=[\(ifaces)], isExpensive=\(path.isExpensive)")
         }
 
-        let queue = DispatchQueue(label: "com.handshake.server.connection.\(UUID().uuidString)", qos: .userInitiated)
+        let connectionId = UUID().uuidString
+        let queue = DispatchQueue(label: "com.handshake.server.connection.\(connectionId)", qos: .userInitiated)
         connection.start(queue: queue)
 
         Task {
@@ -530,7 +531,21 @@ public actor HandshakeServer {
                             break
                         }
 
-                        // 1e. Generate fresh host ephemeral P-256 key pair
+                        // 1e. Verify required master PSK is retrievable before issuing SessionResponse
+                        guard let masterPSK = await trustStore.retrievePreSharedKey(forPeerId: trustRecord.id) else {
+                            print("[SecureDiag][MacServer] connId=\(connectionId.prefix(8)) Rejecting sessionId=\(sessionInit.id.uuidString.prefix(8)) peerRecordId=\(trustRecord.id.uuidString.prefix(8)) hasMasterPSK=false transport=local_wifi")
+                            try await sendRejection(
+                                commandId: sessionInit.id,
+                                peerDeviceId: trustRecord.peer.id.uuidString,
+                                peerDeviceName: trustRecord.peer.displayName,
+                                commandType: "SESSION_INIT",
+                                reason: "Authentication failed: Missing or invalid pre-shared key on Mac. Allow Keychain access or re-pair.",
+                                over: connection
+                            )
+                            break
+                        }
+
+                        // 1f. Generate fresh host ephemeral P-256 key pair
                         let hostEphemeral = EphemeralKeyExchange()
                         let responsePlaceholder = SessionResponse(
                             id: sessionInit.id,
@@ -546,14 +561,14 @@ public actor HandshakeServer {
                             signatureHex: hostSig.hexString
                         )
 
-                        // 1f. Transmit framed SessionResponse to client
+                        // 1g. Transmit framed SessionResponse to client
                         let respData = try JSONEncoder().encode(sessionResponse)
                         try await NetworkFraming.send(data: respData, over: connection)
 
-                        // 1g. Derive fresh session keys & deterministic nonce salts bound to master PSK
+                        // 1h. Derive fresh session keys & deterministic nonce salts bound to master PSK
                         let sharedSecret = try hostEphemeral.computeSharedSecret(peerEphemeralPublicKeyHex: sessionInit.clientEphemeralPublicKeyHex)
                         let transcript = sessionInit.signablePayload + sessionResponse.signablePayload
-                        let masterPSK = await trustStore.retrievePreSharedKey(forPeerId: trustRecord.id)
+                        print("[SecureDiag][MacServer] connId=\(connectionId.prefix(8)) sessionId=\(sessionInit.id.uuidString.prefix(8)) peerRecordId=\(trustRecord.id.uuidString.prefix(8)) hasMasterPSK=true transport=local_wifi")
 
                         let keys = SessionKeyDerivation.deriveKeys(
                             sharedSecret: sharedSecret,
@@ -665,6 +680,7 @@ public actor HandshakeServer {
 
                     let message: CommandMessage
                     do {
+                        print("[SecureDiag][MacServer] Opening envelope connId=\(connectionId.prefix(8)) sessionId=\(activeSession?.sessionId.uuidString.prefix(8) ?? "direct") seq=\(envelope.sequenceNumber) transport=local_wifi")
                         message = try await SecureChannel.open(
                             envelope: envelope,
                             sessionKey: sessionKey,
@@ -699,7 +715,14 @@ public actor HandshakeServer {
                     }
 
                     // 4. Verify command type is authorized in trust record
-                    guard trustRecord.authorizedCapabilities.contains(message.command) else {
+                    let isAuthorized = trustRecord.authorizedCapabilities.contains(message.command) ||
+                        ((message.command == .keyboardInput || message.command.isSystemMediaControl) &&
+                         (trustRecord.authorizedCapabilities.contains(.sleep) ||
+                          trustRecord.authorizedCapabilities.contains(.keyboardInput)))
+                    if message.command == .keyboardInput {
+                        print("[KeyboardDiag][MacServer] Stage 7-8 received keyboard_input id=\(message.id.uuidString.prefix(8)) authorized=\(isAuthorized) paramKeys=\(message.parameters.keys.sorted())")
+                    }
+                    guard isAuthorized else {
                         try await sendRejection(
                             commandId: message.id,
                             peerDeviceId: trustRecord.peer.id.uuidString,
@@ -712,7 +735,7 @@ public actor HandshakeServer {
                     }
 
                     // 5. Update last seen timestamp & record command receipt
-                    try? await trustStore.updateLastSeen(id: trustRecord.id)
+                    try? await trustStore.updateLastSeen(id: trustRecord.id, persistInterval: 30.0)
 
                     let receivedAt = DatabaseManager.iso8601String()
                     _ = try? commandLogRepository?.insert(CommandLogRecord(

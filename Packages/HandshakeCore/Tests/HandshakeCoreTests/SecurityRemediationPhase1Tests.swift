@@ -297,6 +297,7 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
         let activeSibling = TrustRecord(
             id: UUID(),
             peer: makeSyntheticIdentity(displayName: "Sibling", deviceType: .iPhone, publicKeyHex: keyHex.uppercased()),
+            pairedAt: Date().addingTimeInterval(-60),
             isRevoked: false
         )
         try kc.save(data: try JSONEncoder().encode([revokedRec, activeSibling]), forAccount: account)
@@ -306,6 +307,149 @@ final class SecurityRemediationPhase1Tests: XCTestCase {
         let record = await store.getRecord(publicKeyHex: keyHex)
         XCTAssertFalse(trusted)
         XCTAssertEqual(record?.isRevoked, true)
+    }
+
+    func testLegacyPostRevocationPairingSelectsNewerActiveRecord() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.post-revocation.legacy"
+        let keyHex = P256.Signing.PrivateKey().publicKey.rawRepresentation.hexString
+        let revokedAt = Date().addingTimeInterval(-60)
+
+        let revokedRecord = TrustRecord(
+            id: UUID(),
+            peer: makeSyntheticIdentity(displayName: "Old iPhone", deviceType: .iPhone, publicKeyHex: keyHex),
+            pairedAt: revokedAt.addingTimeInterval(-60),
+            isRevoked: true,
+            revokedAt: revokedAt
+        )
+        let repairedRecord = TrustRecord(
+            id: UUID(),
+            peer: makeSyntheticIdentity(displayName: "Re-paired iPhone", deviceType: .iPhone, publicKeyHex: keyHex.uppercased()),
+            pairedAt: revokedAt.addingTimeInterval(60)
+        )
+        try kc.save(data: try JSONEncoder().encode([revokedRecord, repairedRecord]), forAccount: account)
+
+        let store = TrustStore(keychain: kc, storageAccount: account)
+        let selected = await store.getRecord(publicKeyHex: keyHex)
+        let trusted = await store.isDeviceTrusted(publicKeyHex: keyHex)
+        let historical = await store.getRecord(id: revokedRecord.id)
+
+        XCTAssertEqual(selected?.id, repairedRecord.id)
+        XCTAssertTrue(trusted)
+        XCTAssertTrue(historical?.isRevoked ?? false)
+    }
+
+    func testLegacyPostRevocationActiveRecordRetrievesExistingPSKAndBlocksRevokedSiblings() async throws {
+        let kc = InMemoryKeychainStore()
+        let account = "test.post-revocation.psk-retrieval"
+        let keyHex = P256.Signing.PrivateKey().publicKey.rawRepresentation.hexString
+        let revokedAt1 = Date().addingTimeInterval(-120)
+        let revokedAt2 = Date().addingTimeInterval(-60)
+
+        let revoked1 = TrustRecord(
+            id: UUID(),
+            peer: makeSyntheticIdentity(displayName: "Old iPhone 1", deviceType: .iPhone, publicKeyHex: keyHex),
+            pairedAt: revokedAt1.addingTimeInterval(-60),
+            isRevoked: true,
+            revokedAt: revokedAt1
+        )
+        let revoked2 = TrustRecord(
+            id: UUID(),
+            peer: makeSyntheticIdentity(displayName: "Old iPhone 2", deviceType: .iPhone, publicKeyHex: keyHex),
+            pairedAt: revokedAt2.addingTimeInterval(-30),
+            isRevoked: true,
+            revokedAt: revokedAt2
+        )
+        let activeRecord = TrustRecord(
+            id: UUID(),
+            peer: makeSyntheticIdentity(displayName: "Re-paired iPhone", deviceType: .iPhone, publicKeyHex: keyHex.uppercased()),
+            pairedAt: revokedAt2.addingTimeInterval(30)
+        )
+
+        let activePSKData = Data(repeating: 0xAB, count: 32)
+        let staleRevokedPSKData = Data(repeating: 0xCD, count: 32)
+        try kc.save(data: try JSONEncoder().encode([revoked1, revoked2, activeRecord]), forAccount: account)
+        try kc.save(data: activePSKData, forAccount: "\(account).psk.\(activeRecord.id.uuidString)")
+        try kc.save(data: staleRevokedPSKData, forAccount: "\(account).psk.\(revoked2.id.uuidString)")
+
+        let store = TrustStore(keychain: kc, storageAccount: account)
+        let retrievedActiveById = await store.retrievePreSharedKey(forPeerId: activeRecord.id)
+        let retrievedActiveByKey = await store.retrievePreSharedKey(forPublicKeyHex: keyHex)
+        let retrievedRevoked1 = await store.retrievePreSharedKey(forPeerId: revoked1.id)
+        let retrievedRevoked2 = await store.retrievePreSharedKey(forPeerId: revoked2.id)
+
+        XCTAssertEqual(retrievedActiveById?.withUnsafeBytes { Data($0) }, activePSKData)
+        XCTAssertEqual(retrievedActiveByKey?.withUnsafeBytes { Data($0) }, activePSKData)
+        XCTAssertNil(retrievedRevoked1)
+        XCTAssertNil(retrievedRevoked2)
+
+        // Keychain retrieval failures remain safely handled (fail closed)
+        kc.failOnRetrieveAccount = "\(account).psk.\(activeRecord.id.uuidString)"
+        let failedRetrieval = await store.retrievePreSharedKey(forPeerId: activeRecord.id)
+        XCTAssertNil(failedRetrieval)
+    }
+
+    func testPostRevocationFailsClosedForPreRevocationAndMissingRevocationTimestamp() async throws {
+        // 1. Pre-revocation active sibling (pairedAt <= revokedAt) without explicit approval remains rejected
+        let kc1 = InMemoryKeychainStore()
+        let account1 = "test.post-revocation.pre-revocation-rejected"
+        let keyHex1 = P256.Signing.PrivateKey().publicKey.rawRepresentation.hexString
+        let revokedAt = Date().addingTimeInterval(-60)
+
+        let revokedRec = TrustRecord(
+            id: UUID(),
+            peer: makeSyntheticIdentity(displayName: "Revoked", deviceType: .iPhone, publicKeyHex: keyHex1),
+            pairedAt: revokedAt.addingTimeInterval(-120),
+            isRevoked: true,
+            revokedAt: revokedAt
+        )
+        let preRevocationActive = TrustRecord(
+            id: UUID(),
+            peer: makeSyntheticIdentity(displayName: "Pre-Revocation Active", deviceType: .iPhone, publicKeyHex: keyHex1),
+            pairedAt: revokedAt
+        )
+        try kc1.save(data: try JSONEncoder().encode([revokedRec, preRevocationActive]), forAccount: account1)
+        try kc1.save(data: Data(repeating: 0x11, count: 32), forAccount: "\(account1).psk.\(preRevocationActive.id.uuidString)")
+
+        let store1 = TrustStore(keychain: kc1, storageAccount: account1)
+        let selected1 = await store1.getRecord(publicKeyHex: keyHex1)
+        let psk1 = await store1.retrievePreSharedKey(forPeerId: preRevocationActive.id)
+        XCTAssertEqual(selected1?.isRevoked, true)
+        XCTAssertNil(psk1)
+
+        // 2. Missing revocation timestamp on any revoked sibling fails closed unless explicitly approved
+        let kc2 = InMemoryKeychainStore()
+        let account2 = "test.post-revocation.missing-timestamp"
+        let keyHex2 = P256.Signing.PrivateKey().publicKey.rawRepresentation.hexString
+
+        let revokedWithoutTimestamp = TrustRecord(
+            id: UUID(),
+            peer: makeSyntheticIdentity(displayName: "Revoked No Timestamp", deviceType: .iPhone, publicKeyHex: keyHex2),
+            pairedAt: Date().addingTimeInterval(-120),
+            isRevoked: true,
+            revokedAt: nil
+        )
+        let newerActive = TrustRecord(
+            id: UUID(),
+            peer: makeSyntheticIdentity(displayName: "Newer Active", deviceType: .iPhone, publicKeyHex: keyHex2),
+            pairedAt: Date()
+        )
+        try kc2.save(data: try JSONEncoder().encode([revokedWithoutTimestamp, newerActive]), forAccount: account2)
+        try kc2.save(data: Data(repeating: 0x22, count: 32), forAccount: "\(account2).psk.\(newerActive.id.uuidString)")
+
+        let store2 = TrustStore(keychain: kc2, storageAccount: account2)
+        let selected2 = await store2.getRecord(publicKeyHex: keyHex2)
+        let psk2 = await store2.retrievePreSharedKey(forPeerId: newerActive.id)
+        XCTAssertEqual(selected2?.isRevoked, true)
+        XCTAssertNil(psk2)
+
+        // 3. Explicitly approved post-revocation record continues working even if a historical sibling lacks revokedAt
+        try kc2.save(data: try JSONEncoder().encode([newerActive.id]), forAccount: "\(account2).post_revocation_repairs")
+        let store2Approved = TrustStore(keychain: kc2, storageAccount: account2)
+        let selected2Approved = await store2Approved.getRecord(publicKeyHex: keyHex2)
+        let psk2Approved = await store2Approved.retrievePreSharedKey(forPeerId: newerActive.id)
+        XCTAssertEqual(selected2Approved?.id, newerActive.id)
+        XCTAssertEqual(psk2Approved?.withUnsafeBytes { Data($0) }, Data(repeating: 0x22, count: 32))
     }
 
     func testPersistenceFailureRollsBackInMemoryState() async throws {

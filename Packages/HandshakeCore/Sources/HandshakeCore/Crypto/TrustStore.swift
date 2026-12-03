@@ -473,11 +473,9 @@ public actor TrustStore {
               !pendingPSKDeletionRecordIds.contains(id) else {
             return nil
         }
-        let targetKey = Self.normalizedKey(record.peer.publicKeyHex)
-        let hasRevokedSibling = records.values.contains {
-            Self.normalizedKey($0.peer.publicKeyHex) == targetKey && $0.isRevoked
-        }
-        if hasRevokedSibling && !approvedPostRevocationIds.contains(id) {
+        guard let authoritative = authoritativeActiveRecord(forPublicKeyHex: record.peer.publicKeyHex),
+              authoritative.id == id,
+              Self.normalizedKey(authoritative.peer.publicKeyHex) == Self.normalizedKey(record.peer.publicKeyHex) else {
             return nil
         }
         do {
@@ -488,9 +486,11 @@ public actor TrustStore {
             if let hex = record.preSharedKeyHex, let data = Data(hexString: hex), data.count == 32 {
                 return SymmetricKey(data: data)
             }
+            print("[SecureDiag][TrustStore] PSK itemNotFound in Keychain for peerId=\(id.uuidString.prefix(8))")
             return nil
         } catch {
             // Fail closed on unexpected Keychain retrieval errors
+            print("[SecureDiag][TrustStore] PSK Keychain retrieval failed for peerId=\(id.uuidString.prefix(8)): \(error.localizedDescription)")
             return nil
         }
     }
@@ -662,6 +662,30 @@ public actor TrustStore {
         records[id]
     }
 
+    private func isApprovedPostRevocation(_ active: TrustRecord, revokedSiblings: [TrustRecord]) -> Bool {
+        if revokedSiblings.isEmpty || approvedPostRevocationIds.contains(active.id) {
+            return true
+        }
+        // Fail closed if any revoked sibling lacks a revocation timestamp.
+        let revocationDates = revokedSiblings.compactMap(\.revokedAt)
+        guard revocationDates.count == revokedSiblings.count,
+              let latestRevocation = revocationDates.max() else {
+            return false
+        }
+        return active.pairedAt > latestRevocation
+    }
+
+    private func authoritativeActiveRecord(forPublicKeyHex publicKeyHex: String) -> TrustRecord? {
+        let matches = records(matchingPublicKeyHex: publicKeyHex)
+        let revokedMatches = Self.recordsByNewestFirst(matches.filter(\.isRevoked))
+        let activeMatches = Self.recordsByNewestFirst(matches.filter(\.isActive))
+        guard let active = activeMatches.first,
+              isApprovedPostRevocation(active, revokedSiblings: revokedMatches) else {
+            return nil
+        }
+        return active
+    }
+
     /// Deterministically retrieves the authoritative trust record for a normalized public key.
     /// Fails closed on legacy partial revocation while preserving V1 approved post-revocation re-pairings.
     public func getRecord(publicKeyHex: String) -> TrustRecord? {
@@ -669,10 +693,8 @@ public actor TrustStore {
         let revokedMatches = Self.recordsByNewestFirst(matches.filter(\.isRevoked))
         let activeMatches = Self.recordsByNewestFirst(matches.filter(\.isActive))
 
-        if revokedMatches.isEmpty {
-            return activeMatches.first
-        }
-        if let active = activeMatches.first, approvedPostRevocationIds.contains(active.id) {
+        if let active = activeMatches.first,
+           isApprovedPostRevocation(active, revokedSiblings: revokedMatches) {
             return active
         }
         return revokedMatches.first
@@ -781,14 +803,27 @@ public actor TrustStore {
     }
 
     /// Updates the last seen timestamp of an active peer connection.
-    public func updateLastSeen(id: UUID, date: Date = Date()) throws {
+    private var lastPersistedSeenAt: [UUID: Date] = [:]
+
+    /// Updates the `lastSeenAt` timestamp for an active trusted device.
+    /// When `persistInterval > 0`, updates memory immediately and throttles Keychain writes
+    /// to avoid `securityd` IPC contention during high-frequency streaming commands.
+    public func updateLastSeen(id: UUID, date: Date = Date(), persistInterval: TimeInterval = 0) throws {
         try ensureStoreLoaded()
         guard var record = records[id], record.isActive else { return }
+        if persistInterval > 0,
+           let lastPersisted = lastPersistedSeenAt[id],
+           date.timeIntervalSince(lastPersisted) < persistInterval {
+            record.lastSeenAt = date
+            records[id] = record
+            return
+        }
         let previousRecords = records
         record.lastSeenAt = date
         records[id] = record
         do {
             try saveToKeychain()
+            lastPersistedSeenAt[id] = date
         } catch {
             records = previousRecords
             throw error

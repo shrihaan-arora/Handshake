@@ -127,7 +127,8 @@ final class BenchmarkTests: XCTestCase {
         )
 
         let trustStore = TrustStore(keychain: testKeychain, storageAccount: "bench.truststore")
-        let trustRecord = TrustRecord(peer: clientId.identity, authorizedCapabilities: [.sleep, .lockScreen, .ping])
+        let pskHex = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+        let trustRecord = TrustRecord(peer: clientId.identity, authorizedCapabilities: [.sleep, .lockScreen, .ping], preSharedKeyHex: pskHex)
         try await trustStore.addOrUpdate(trustRecord)
 
         let serverPort: UInt16 = 5898
@@ -152,7 +153,7 @@ final class BenchmarkTests: XCTestCase {
 
         // 1. Warm-up iterations to prime Network.framework queues, TLS/TCP caches, and CryptoKit engines
         for _ in 0..<3 {
-            let ack = try await client.sendCommand(.sleep, to: endpoint, trustedHostPublicKeyHex: hostId.identity.publicKeyHex)
+            let ack = try await client.sendCommand(.sleep, to: endpoint, trustedHostPublicKeyHex: hostId.identity.publicKeyHex, preSharedKeyHex: pskHex)
             XCTAssertEqual(ack.status, .executed)
         }
 
@@ -161,7 +162,7 @@ final class BenchmarkTests: XCTestCase {
         var latencies: [Double] = []
         for _ in 0..<sampleCount {
             let start = DispatchTime.now()
-            let ack = try await client.sendCommand(.sleep, to: endpoint, trustedHostPublicKeyHex: hostId.identity.publicKeyHex)
+            let ack = try await client.sendCommand(.sleep, to: endpoint, trustedHostPublicKeyHex: hostId.identity.publicKeyHex, preSharedKeyHex: pskHex)
             let durationMs = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000.0
             latencies.append(durationMs)
             XCTAssertEqual(ack.status, .executed)

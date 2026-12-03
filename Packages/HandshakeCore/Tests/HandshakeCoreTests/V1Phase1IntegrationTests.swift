@@ -143,6 +143,8 @@ final class V1Phase1IntegrationTests: XCTestCase {
             case .ping: return .executed
             case .lockScreen: return .rejected("Lock Screen command is unsupported in V1")
             case .queryStatus: return .executed
+            case .keyboardInput: return .executed
+            case .volumeUp, .volumeDown, .volumeMute, .brightnessUp, .brightnessDown: return .executed
             }
         }
 

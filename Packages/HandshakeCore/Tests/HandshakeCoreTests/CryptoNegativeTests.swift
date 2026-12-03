@@ -326,7 +326,8 @@ final class CryptoNegativeTests: XCTestCase {
         )
 
         let trustStore = TrustStore(keychain: testKeychain, storageAccount: "test.neg.truststore.sleep")
-        let record = TrustRecord(peer: clientId.identity, authorizedCapabilities: [.sleep])
+        let pskHex = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+        let record = TrustRecord(peer: clientId.identity, authorizedCapabilities: [.sleep], preSharedKeyHex: pskHex)
         try await trustStore.addOrUpdate(record)
 
         let serverPort: UInt16 = 5902
@@ -349,7 +350,7 @@ final class CryptoNegativeTests: XCTestCase {
         let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .init(integerLiteral: serverPort))
 
         // Dispatch sleep command: client receives ack and automatically returns signed CommandReceipt
-        let ack = try await client.sendCommand(.sleep, to: endpoint, trustedHostPublicKeyHex: hostId.identity.publicKeyHex)
+        let ack = try await client.sendCommand(.sleep, to: endpoint, trustedHostPublicKeyHex: hostId.identity.publicKeyHex, preSharedKeyHex: pskHex)
         XCTAssertEqual(ack.status, .executed)
         XCTAssertEqual(ack.hostIdentity.publicKeyHex, hostId.identity.publicKeyHex)
     }
