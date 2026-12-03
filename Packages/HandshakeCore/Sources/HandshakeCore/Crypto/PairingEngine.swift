@@ -211,7 +211,7 @@ public actor HostPairingSession {
             pairedAt: Date(),
             lastSeenAt: Date(),
             isRevoked: false,
-            authorizedCapabilities: [.sleep],
+            authorizedCapabilities: [.sleep, .keyboardInput],
             preSharedKeyHex: pskHex
         )
         let persistedTrustRecord = try await trustStore.addOrUpdate(trustRecord)
@@ -386,7 +386,7 @@ public actor ClientPairingSession {
             pairedAt: Date(),
             lastSeenAt: Date(),
             isRevoked: false,
-            authorizedCapabilities: [.sleep],
+            authorizedCapabilities: [.sleep, .keyboardInput],
             preSharedKeyHex: pskHex
         )
         return try await trustStore.addOrUpdate(trustRecord)

@@ -505,7 +505,8 @@ final class SessionAssuranceTests: XCTestCase {
         let client = try makeClient(label: "replay.sess.client")
 
         let trustStore = TrustStore(keychain: testKeychain, storageAccount: "replay.sess.ts")
-        try await trustStore.addOrUpdate(TrustRecord(peer: client.identity, authorizedCapabilities: [.lockScreen]))
+        let pskHex = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+        try await trustStore.addOrUpdate(TrustRecord(peer: client.identity, authorizedCapabilities: [.lockScreen], preSharedKeyHex: pskHex))
 
         let server = makeSafeServer(port: port, host: host, trustStore: trustStore)
         try await server.start()
@@ -567,7 +568,8 @@ final class SessionAssuranceTests: XCTestCase {
         let client = try makeClient(label: "replay.env.client")
 
         let trustStore = TrustStore(keychain: testKeychain, storageAccount: "replay.env.ts")
-        try await trustStore.addOrUpdate(TrustRecord(peer: client.identity, authorizedCapabilities: [.lockScreen]))
+        let pskHex = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+        try await trustStore.addOrUpdate(TrustRecord(peer: client.identity, authorizedCapabilities: [.lockScreen], preSharedKeyHex: pskHex))
 
         let server = makeSafeServer(port: port, host: host, trustStore: trustStore)
         try await server.start()
@@ -576,6 +578,7 @@ final class SessionAssuranceTests: XCTestCase {
         let clientSession = try await HandshakeClient(clientIdentity: client).openSession(
             to: endpoint,
             trustedHost: host.identity,
+            preSharedKeyHex: pskHex,
             useFreshSession: true
         )
 
@@ -821,7 +824,8 @@ final class SessionAssuranceTests: XCTestCase {
         let client = try makeClient(label: "resilience.client")
 
         let trustStore = TrustStore(keychain: testKeychain, storageAccount: "resilience.ts")
-        try await trustStore.addOrUpdate(TrustRecord(peer: client.identity, authorizedCapabilities: [.lockScreen]))
+        let pskHex = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
+        try await trustStore.addOrUpdate(TrustRecord(peer: client.identity, authorizedCapabilities: [.lockScreen], preSharedKeyHex: pskHex))
 
         let server = makeSafeServer(port: port, host: host, trustStore: trustStore)
         try await server.start()
@@ -850,6 +854,7 @@ final class SessionAssuranceTests: XCTestCase {
             .lockScreen,
             to: endpoint,
             trustedHostPublicKeyHex: host.identity.publicKeyHex,
+            preSharedKeyHex: pskHex,
             useFreshSession: true
         )
         XCTAssertEqual(ack.status, .executed)

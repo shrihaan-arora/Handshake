@@ -203,10 +203,23 @@ public struct iPhoneDashboardView: View {
                             .padding(.horizontal, HandshakeTheme.Spacing.md)
 
                         HandshakeActionButton(
+                            title: "Remote Keyboard",
+                            subtitle: "Type into the focused application on \(viewModel.pairedMac?.displayName ?? "Mac")",
+                            systemImage: "keyboard",
+                            style: .primary,
+                            isEnabled: viewModel.pairedMac != nil && !viewModel.isExecutingCommand,
+                            isLoading: false,
+                            statusBadge: nil
+                        ) {
+                            viewModel.handleOpenKeyboardTapped()
+                        }
+                        .padding(.horizontal, HandshakeTheme.Spacing.md)
+
+                        HandshakeActionButton(
                             title: "Sleep Mac",
                             subtitle: "Puts system into low-power sleep mode",
                             systemImage: "moon.zzz.fill",
-                            style: .primary,
+                            style: .secondary,
                             isEnabled: viewModel.pairedMac != nil && !viewModel.isExecutingCommand,
                             isLoading: viewModel.isExecutingCommand && viewModel.commandStage.command == .sleep,
                             statusBadge: viewModel.commandStage.command == .sleep ? viewModel.commandStage.stageLabel : nil
@@ -283,6 +296,9 @@ public struct iPhoneDashboardView: View {
             }
             .sheet(isPresented: $viewModel.isPairingSheetPresented) {
                 PairingScannerView(viewModel: viewModel)
+            }
+            .sheet(isPresented: $viewModel.isKeyboardModePresented) {
+                KeyboardModeView(viewModel: viewModel)
             }
             .sheet(isPresented: $viewModel.isSecurityAuditPresented) {
                 SecurityAuditView(status: viewModel.securityStatus)

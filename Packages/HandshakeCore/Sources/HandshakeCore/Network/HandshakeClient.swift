@@ -36,6 +36,7 @@ public final class HandshakeClient: Sendable {
 
     private let clientIdentity: CryptoIdentity
     private let sequenceCounter: SequenceCounter
+    private let persistentBLEClient: BLECentralClient
 
     public init(
         clientIdentity: CryptoIdentity,
@@ -43,6 +44,15 @@ public final class HandshakeClient: Sendable {
     ) {
         self.clientIdentity = clientIdentity
         self.sequenceCounter = sequenceCounter
+        self.persistentBLEClient = BLECentralClient(
+            clientIdentity: clientIdentity,
+            sequenceCounter: sequenceCounter
+        )
+    }
+
+    /// Cleanly disconnects any persistent BLE session/peripheral held for fallback commands.
+    public func disconnectBLE() {
+        persistentBLEClient.disconnect()
     }
 
     // MARK: - Discovery
@@ -480,6 +490,7 @@ public final class HandshakeClient: Sendable {
         // Derive fresh session keys & deterministic nonce salts bound to master PSK
         let sharedSecret = try clientEphemeral.computeSharedSecret(peerEphemeralPublicKeyHex: sessionResponse.hostEphemeralPublicKeyHex)
         let transcript = sessionInit.signablePayload + sessionResponse.signablePayload
+        print("[SecureDiag][Client] sessionId=\(sessionId.uuidString.prefix(8)) hasMasterPSK=\(masterPSK != nil) transport=local_wifi")
         let keys = SessionKeyDerivation.deriveKeys(
             sharedSecret: sharedSecret,
             sessionId: sessionId,
@@ -514,6 +525,7 @@ public final class HandshakeClient: Sendable {
     public func executeCommandWithFallback(
         _ commandType: CommandType,
         to targetMac: DeviceIdentity,
+        parameters: [String: String] = [:],
         preSharedKeyHex: String? = nil,
         masterPSK: SymmetricKey? = nil,
         useFreshSession: Bool = true,
@@ -524,6 +536,7 @@ public final class HandshakeClient: Sendable {
         try await executeCommandWithFallback(
             commandType,
             to: targetMac,
+            parameters: parameters,
             preSharedKeyHex: preSharedKeyHex,
             masterPSK: masterPSK,
             useFreshSession: useFreshSession,
@@ -537,6 +550,7 @@ public final class HandshakeClient: Sendable {
     func executeCommandWithFallback(
         _ commandType: CommandType,
         to targetMac: DeviceIdentity,
+        parameters: [String: String] = [:],
         preSharedKeyHex: String? = nil,
         masterPSK: SymmetricKey? = nil,
         useFreshSession: Bool = true,
@@ -545,6 +559,69 @@ public final class HandshakeClient: Sendable {
         onStateChange: (@Sendable (ConnectionState) -> Void)? = nil,
         bleCommandExecutor: BLECommandExecutor?
     ) async throws -> (acknowledgment: CommandAcknowledgment, transport: TransportType) {
+        // Fast-path: reuse an already-connected, authenticated BLE session for sustained
+        // keyboard input and system controls so rapid interactions avoid repeated Wi-Fi timeouts.
+        if (commandType == .keyboardInput || commandType.isSystemMediaControl),
+           bleCommandExecutor == nil,
+           persistentBLEClient.hasActiveAuthenticatedSession(forHostPublicKeyHex: targetMac.publicKeyHex) {
+            do {
+                let peripheral = try await persistentBLEClient.discoverAndConnect(
+                    targetPeerPublicKeyHex: targetMac.publicKeyHex,
+                    timeoutSeconds: bleTimeoutSeconds
+                )
+                let ack = try await persistentBLEClient.sendCommand(
+                    commandType,
+                    to: peripheral,
+                    trustedHost: targetMac,
+                    parameters: parameters,
+                    preSharedKeyHex: preSharedKeyHex,
+                    masterPSK: masterPSK,
+                    useFreshSession: useFreshSession,
+                    onStateChange: onStateChange
+                )
+                return (ack, .bluetoothLE)
+            } catch let error as ClientError {
+                persistentBLEClient.disconnect()
+                switch error {
+                case .invalidAcknowledgment, .commandRejected, .executionFailed:
+                    throw error
+                case .macNotFound, .timeout, .connectionFailed:
+                    break
+                }
+            } catch {
+                // Transient BLE link blip: attempt one immediate BLE reconnect before
+                // falling back to a 2s Wi-Fi Bonjour discovery probe.
+                persistentBLEClient.disconnect()
+                do {
+                    let peripheral = try await persistentBLEClient.discoverAndConnect(
+                        targetPeerPublicKeyHex: targetMac.publicKeyHex,
+                        timeoutSeconds: min(bleTimeoutSeconds, 3.0)
+                    )
+                    let ack = try await persistentBLEClient.sendCommand(
+                        commandType,
+                        to: peripheral,
+                        trustedHost: targetMac,
+                        parameters: parameters,
+                        preSharedKeyHex: preSharedKeyHex,
+                        masterPSK: masterPSK,
+                        useFreshSession: useFreshSession,
+                        onStateChange: onStateChange
+                    )
+                    return (ack, .bluetoothLE)
+                } catch let retryErr as ClientError {
+                    persistentBLEClient.disconnect()
+                    switch retryErr {
+                    case .invalidAcknowledgment, .commandRejected, .executionFailed:
+                        throw retryErr
+                    case .macNotFound, .timeout, .connectionFailed:
+                        break
+                    }
+                } catch {
+                    persistentBLEClient.disconnect()
+                }
+            }
+        }
+
         // 1. Preferred local TCP transport
         onStateChange?(.connecting(transport: .localWiFi))
         do {
@@ -558,6 +635,7 @@ public final class HandshakeClient: Sendable {
                 commandType,
                 to: endpoint,
                 trustedHostPublicKeyHex: targetMac.publicKeyHex,
+                parameters: parameters,
                 preSharedKeyHex: preSharedKeyHex,
                 masterPSK: masterPSK,
                 useFreshSession: useFreshSession,
@@ -578,7 +656,7 @@ public final class HandshakeClient: Sendable {
             throw error
         }
 
-        // 2. Automatic Bluetooth LE Fallback
+        // 2. Automatic Bluetooth LE Fallback (reusing persistent CBCentralManager & GATT connection)
         onStateChange?(.connecting(transport: .bluetoothLE))
         if let bleCommandExecutor {
             do {
@@ -600,20 +678,17 @@ public final class HandshakeClient: Sendable {
                 throw ClientError.connectionFailed(reason)
             }
         }
-        let bleClient = BLECentralClient(clientIdentity: clientIdentity, sequenceCounter: sequenceCounter)
-        defer {
-            bleClient.disconnect()
-        }
 
         do {
-            let peripheral = try await bleClient.discoverAndConnect(
+            let peripheral = try await persistentBLEClient.discoverAndConnect(
                 targetPeerPublicKeyHex: targetMac.publicKeyHex,
                 timeoutSeconds: bleTimeoutSeconds
             )
-            let ack = try await bleClient.sendCommand(
+            let ack = try await persistentBLEClient.sendCommand(
                 commandType,
                 to: peripheral,
                 trustedHost: targetMac,
+                parameters: parameters,
                 preSharedKeyHex: preSharedKeyHex,
                 masterPSK: masterPSK,
                 useFreshSession: useFreshSession,
@@ -621,8 +696,10 @@ public final class HandshakeClient: Sendable {
             )
             return (ack, .bluetoothLE)
         } catch let error as ClientError {
+            persistentBLEClient.disconnect()
             throw error
         } catch {
+            persistentBLEClient.disconnect()
             let reason = "Wi-Fi was unavailable and BLE connection failed: \(error.localizedDescription)"
             onStateChange?(.connectionFailed(reason: reason))
             throw ClientError.connectionFailed(reason)
@@ -635,6 +712,7 @@ public final class HandshakeClient: Sendable {
         _ commandType: CommandType,
         to endpoint: NWEndpoint,
         trustedHostPublicKeyHex: String,
+        parameters: [String: String] = [:],
         preSharedKeyHex: String? = nil,
         masterPSK: SymmetricKey? = nil,
         useFreshSession: Bool = true,
@@ -695,7 +773,8 @@ public final class HandshakeClient: Sendable {
         let commandMessage = CommandMessage(
             command: commandType,
             timestamp: Date(),
-            validityWindowSeconds: 30.0
+            validityWindowSeconds: 30.0,
+            parameters: parameters
         )
 
         // 4. Seal envelope

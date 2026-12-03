@@ -134,9 +134,11 @@ final class SecurityRemediationTests: XCTestCase {
         let port = getNextPort()
         let hostTrustStore = TrustStore(keychain: testKeychain, storageAccount: "remediation.store.\(UUID().uuidString)")
 
+        let pskHex = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
         try await hostTrustStore.addOrUpdate(TrustRecord(
             peer: client.identity,
-            authorizedCapabilities: [.sleep]
+            authorizedCapabilities: [.sleep],
+            preSharedKeyHex: pskHex
         ))
 
         let server = createServer(port: port, host: host, trustStore: hostTrustStore)
@@ -193,9 +195,11 @@ final class SecurityRemediationTests: XCTestCase {
         let port = getNextPort()
         let hostTrustStore = TrustStore(keychain: testKeychain, storageAccount: "remediation.store.\(UUID().uuidString)")
 
+        let pskHex = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hexString }
         try await hostTrustStore.addOrUpdate(TrustRecord(
             peer: client.identity,
-            authorizedCapabilities: [.sleep]
+            authorizedCapabilities: [.sleep],
+            preSharedKeyHex: pskHex
         ))
 
         let server = createServer(port: port, host: host, trustStore: hostTrustStore)
