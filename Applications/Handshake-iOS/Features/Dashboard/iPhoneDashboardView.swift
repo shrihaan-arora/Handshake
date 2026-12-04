@@ -34,25 +34,25 @@ public struct iPhoneDashboardView: View {
                                     viewModel.handleConnectionDiagnosticsTapped()
                                 } label: {
                                     Image(systemName: "waveform.path.ecg")
-                                        .font(.system(size: 18))
+                                        .font(.system(size: 16, weight: .semibold))
                                         .foregroundStyle(.primary)
-                                        .padding(HandshakeTheme.Spacing.xs + 2)
+                                        .frame(width: 36, height: 36)
                                         .background(.ultraThinMaterial, in: Circle())
                                         .overlay(
                                             Circle()
                                                 .stroke(HandshakeTheme.Colors.hairline, lineWidth: 1)
                                         )
                                 }
-                                .accessibilityLabel("Connection Diagnostics")
-                                .accessibilityHint("Opens real-time transport, Wi-Fi socket and Bluetooth diagnostics")
+                                .accessibilityLabel("Activity and Diagnostics")
+                                .accessibilityHint("Opens real-time transport, activity timeline, and latency diagnostics")
 
                                 Button {
                                     viewModel.handleSecurityAuditTapped()
                                 } label: {
                                     Image(systemName: "shield.lefthalf.filled")
-                                        .font(.system(size: 20))
+                                        .font(.system(size: 17, weight: .semibold))
                                         .foregroundStyle(.primary)
-                                        .padding(HandshakeTheme.Spacing.xs + 2)
+                                        .frame(width: 36, height: 36)
                                         .background(.ultraThinMaterial, in: Circle())
                                         .overlay(
                                             Circle()
@@ -97,13 +97,17 @@ public struct iPhoneDashboardView: View {
                                 Spacer()
 
                                 Circle()
-                                    .fill(HandshakeTheme.Colors.connected)
+                                    .fill(viewModel.activeTransport != nil ? HandshakeTheme.Colors.connected : Color.secondary.opacity(0.4))
                                     .frame(width: 10, height: 10)
                             }
                         }
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("Paired device: \(mac.displayName), \(mac.modelIdentifier), fingerprint \(mac.shortFingerprint)")
                         .padding(.horizontal, HandshakeTheme.Spacing.md)
+
+                        // MARK: - Transport Selector (Wi-Fi / Bluetooth)
+                        transportSelectorSection
+                            .padding(.horizontal, HandshakeTheme.Spacing.md)
                     } else {
                         VStack(spacing: HandshakeTheme.Spacing.sm) {
                             // Option 1: Direct Bluetooth LE Pairing (Primary & Zero-Camera)
@@ -300,9 +304,14 @@ public struct iPhoneDashboardView: View {
             .sheet(isPresented: $viewModel.isKeyboardModePresented) {
                 KeyboardModeView(viewModel: viewModel)
             }
+            .sheet(isPresented: $viewModel.isConnectionDiagnosticsPresented) {
+                ConnectionDiagnosticsView(viewModel: viewModel)
+            }
             .sheet(isPresented: $viewModel.isSecurityAuditPresented) {
                 SecurityAuditView(status: viewModel.securityStatus)
             }
+            .animation(.easeInOut(duration: 0.2), value: viewModel.activeTransport)
+            .animation(.easeInOut(duration: 0.2), value: viewModel.connectionState)
             .alert(viewModel.alertTitle, isPresented: Binding(
                 get: { viewModel.alertMessage != nil },
                 set: { if !$0 { viewModel.dismissNotice() } }
@@ -430,5 +439,183 @@ public struct iPhoneDashboardView: View {
             }
             .padding(.vertical, HandshakeTheme.Spacing.xs)
         }
+    }
+
+    // MARK: - Transport Selector Section
+
+    @ViewBuilder
+    private var transportSelectorSection: some View {
+        HandshakeCard {
+            VStack(alignment: .leading, spacing: HandshakeTheme.Spacing.sm) {
+                HStack(spacing: HandshakeTheme.Spacing.xs) {
+                    Text("TRANSPORT")
+                        .font(.caption)
+                        .fontWeight(.bold)
+                        .tracking(1.0)
+                        .foregroundStyle(.secondary)
+
+                    if let active = viewModel.activeTransport {
+                        Text(active == .localWiFi ? "Wi-Fi" : (active == .bluetoothLE ? "Bluetooth" : "Hybrid"))
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(HandshakeTheme.Colors.connected.opacity(0.16), in: Capsule())
+                            .foregroundStyle(HandshakeTheme.Colors.connected)
+                    } else {
+                        Text("Disconnected")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    if viewModel.transportPreference != .automatic {
+                        Button("Auto") {
+                            viewModel.resetTransportPreferenceToAutomatic()
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .disabled(viewModel.isSwitchingTransport)
+                    }
+
+                    Button {
+                        viewModel.refreshTransportAvailability()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.isSwitchingTransport)
+                    .accessibilityLabel("Refresh Transport Availability")
+                }
+
+                HStack(spacing: HandshakeTheme.Spacing.sm) {
+                    transportOptionButton(
+                        title: "Wi-Fi",
+                        subtitle: "Primary",
+                        systemImage: "wifi",
+                        state: viewModel.wifiTransportOptionState,
+                        transport: .localWiFi
+                    )
+
+                    transportOptionButton(
+                        title: "Bluetooth",
+                        subtitle: "Secondary",
+                        systemImage: "dot.radiowaves.left.and.right",
+                        state: viewModel.bleTransportOptionState,
+                        transport: .bluetoothLE
+                    )
+                }
+
+                if let error = viewModel.transportSwitchError {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 2)
+                } else if viewModel.transportPreference != .automatic {
+                    Text("Manual selection active for this session (\(viewModel.transportPreference == .bluetoothLE ? "Bluetooth" : "Wi-Fi")).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Wi-Fi preferred by default; automatically falls back to Bluetooth when unavailable.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func transportOptionButton(
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        state: DashboardViewModel.TransportOptionState,
+        transport: TransportType
+    ) -> some View {
+        let isActive = state == .active
+        let isAvailable = state == .available
+        let isSwitching = state == .switching
+
+        let statusText: String = {
+            switch state {
+            case .active: return "Active"
+            case .available: return "Available"
+            case .unavailable: return "Unavailable"
+            case .switching: return "Connecting…"
+            }
+        }()
+
+        let statusColor: Color = {
+            switch state {
+            case .active: return HandshakeTheme.Colors.connected
+            case .available: return Color.accentColor
+            case .unavailable: return .secondary
+            case .switching: return .orange
+            }
+        }()
+
+        Button {
+            viewModel.selectTransport(transport)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: systemImage)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isActive ? HandshakeTheme.Colors.connected : (isAvailable ? Color.accentColor : .secondary))
+
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                    Spacer()
+
+                    if isSwitching {
+                        ProgressView()
+                            .scaleEffect(0.7)
+                    } else if isActive {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(HandshakeTheme.Colors.connected)
+                    }
+                }
+
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 6, height: 6)
+                    Text("\(statusText) • \(subtitle)")
+                        .font(.caption2)
+                        .foregroundStyle(isActive ? HandshakeTheme.Colors.connected : .secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isActive ? HandshakeTheme.Colors.connected.opacity(0.10) : Color.primary.opacity(0.05),
+                in: RoundedRectangle(cornerRadius: HandshakeTheme.Radius.sm, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: HandshakeTheme.Radius.sm, style: .continuous)
+                    .stroke(
+                        isActive ? HandshakeTheme.Colors.connected : (isAvailable ? Color.accentColor.opacity(0.35) : HandshakeTheme.Colors.hairline),
+                        lineWidth: isActive ? 1.5 : 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(viewModel.isSwitchingTransport || viewModel.isExecutingCommand)
+        .accessibilityLabel("\(title) transport, \(statusText)")
     }
 }

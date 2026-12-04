@@ -145,6 +145,7 @@ final class V1Phase1IntegrationTests: XCTestCase {
             case .queryStatus: return .executed
             case .keyboardInput: return .executed
             case .volumeUp, .volumeDown, .volumeMute, .brightnessUp, .brightnessDown: return .executed
+            case .trackpadMove, .trackpadScroll, .trackpadEvent: return .executed
             }
         }
 

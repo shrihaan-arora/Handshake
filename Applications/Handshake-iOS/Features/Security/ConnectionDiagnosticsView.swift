@@ -1,18 +1,15 @@
 import SwiftUI
-import Network
-import CoreBluetooth
 import HandshakeCore
 
 public struct ConnectionDiagnosticsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject public var viewModel: DashboardViewModel
 
-    @State private var pingLatencyMs: Double? = nil
-    @State private var isRunningPing: Bool = false
-    @State private var diagnosticLogs: [String] = [
-        "Diagnostics initialized",
-        "Dual transport monitor ready (Wi-Fi/TCP + BLE)"
-    ]
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
 
     public init(viewModel: DashboardViewModel) {
         self.viewModel = viewModel
@@ -21,11 +18,11 @@ public struct ConnectionDiagnosticsView: View {
     public var body: some View {
         NavigationStack {
             List {
-                // Section 1: Active Transport Overview
-                Section("Active Transport Status") {
+                // MARK: - 1. Connection Health Summary
+                Section("Connection Health Summary") {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Current Path")
+                            Text(activeTransportTitle)
                                 .font(.headline)
                             Text(activeTransportDescription)
                                 .font(.caption)
@@ -35,140 +32,232 @@ public struct ConnectionDiagnosticsView: View {
                         StatusPillView(state: viewModel.connectionState)
                     }
                     .padding(.vertical, 4)
-                }
 
-                // Section 2: Wi-Fi / Local TCP Diagnostics
-                Section("Wi-Fi / TCP Transport") {
                     DiagnosticRow(
-                        title: "Service Discovery",
-                        value: "_handshake._tcp (Bonjour)",
-                        icon: "wifi"
+                        title: "Transport Preference",
+                        value: preferenceLabel,
+                        icon: "arrow.triangle.branch"
                     )
                     DiagnosticRow(
-                        title: "Target Port",
-                        value: "TCP 5894",
-                        icon: "network"
+                        title: "Connection Uptime",
+                        value: uptimeDescription,
+                        icon: "clock"
                     )
                     DiagnosticRow(
-                        title: "Framing Protocol",
-                        value: "4-byte BigEndian length-prefix (<64KB)",
-                        icon: "arrow.left.and.right"
-                    )
-                    if let latency = pingLatencyMs {
-                        DiagnosticRow(
-                            title: "Measured Latency",
-                            value: String(format: "%.1f ms", latency),
-                            icon: "speedometer"
-                        )
-                    }
-                }
-
-                // Section 3: Bluetooth Low Energy Diagnostics
-                Section("Bluetooth Low Energy Transport") {
-                    DiagnosticRow(
-                        title: "GATT Service UUID",
-                        value: "A67D5894-0409-411B-8233-000000000001",
-                        icon: "dot.radiowaves.left.and.right"
-                    )
-                    DiagnosticRow(
-                        title: "Command Characteristic",
-                        value: "A67D5894-0409-411B-8233-000000000002",
-                        icon: "arrow.up.circle"
-                    )
-                    DiagnosticRow(
-                        title: "Response Characteristic",
-                        value: "A67D5894-0409-411B-8233-000000000003",
-                        icon: "arrow.down.circle"
-                    )
-                    DiagnosticRow(
-                        title: "Frame Chunking",
-                        value: "180-byte slices with CRC32 integrity",
-                        icon: "square.split.3x3"
-                    )
-                    DiagnosticRow(
-                        title: "Discovered BLE Peers",
-                        value: "\(viewModel.discoveredBLEHosts.count) nearby",
-                        icon: "laptopcomputer"
+                        title: "Last Successful Communication",
+                        value: lastCommunicationDescription,
+                        icon: "checkmark.circle"
                     )
                 }
 
-                // Section 4: Cryptographic Binding & Trust
-                Section("Paired Peer Cryptographic Binding") {
+                // MARK: - 2. Paired Mac & Security Binding
+                Section("Connected MacBook") {
                     if let mac = viewModel.pairedMac {
                         DiagnosticRow(
-                            title: "Paired Mac",
-                            value: mac.displayName,
-                            icon: "macbook"
+                            title: "Device Name",
+                            value: "\(mac.displayName) (\(mac.modelIdentifier))",
+                            icon: mac.deviceType.sfSymbolName
                         )
                         DiagnosticRow(
-                            title: "Device Model",
-                            value: mac.modelIdentifier,
-                            icon: "info.circle"
-                        )
-                        DiagnosticRow(
-                            title: "Identity Key",
+                            title: "Identity Fingerprint",
                             value: mac.shortFingerprint,
                             icon: "key.fill"
                         )
                         DiagnosticRow(
-                            title: "Session Cipher",
-                            value: "AES-256-GCM (Hardware Ephemeral)",
+                            title: "Encryption",
+                            value: "AES-256-GCM + ECDSA P-256",
                             icon: "lock.shield.fill"
                         )
                     } else {
-                        Text("No Mac companion currently paired.")
+                        Text("No paired Mac configured.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                // Section 5: Live Transport Diagnostic Log
-                Section("Diagnostic Activity Log") {
-                    ForEach(diagnosticLogs, id: \.self) { log in
-                        Text(log)
-                            .font(.system(.caption, design: .monospaced))
+                // MARK: - 3. Command Delivery & Errors
+                Section("Command Delivery") {
+                    DiagnosticRow(
+                        title: "Delivered Commands",
+                        value: "\(viewModel.commandSuccessCount)",
+                        icon: "checkmark.seal"
+                    )
+                    DiagnosticRow(
+                        title: "Failed Commands",
+                        value: "\(viewModel.commandFailureCount)",
+                        icon: "xmark.octagon"
+                    )
+                    if let lastError = viewModel.lastDiagnosticError {
+                        DiagnosticRow(
+                            title: "Most Recent Error",
+                            value: lastError,
+                            icon: "exclamationmark.triangle.fill",
+                            tint: .orange
+                        )
+                    } else {
+                        DiagnosticRow(
+                            title: "Most Recent Error",
+                            value: "None recorded in this session",
+                            icon: "checkmark.shield"
+                        )
+                    }
+                }
+
+                // MARK: - 4. Measured Latency Metrics (Source-Labelled)
+                Section("Measured Latency (Local Sources)") {
+                    if let bleStats = viewModel.bleTransportMetricsSnapshot(), bleStats.totalCommands > 0 {
+                        DiagnosticRow(
+                            title: "CoreBluetooth Last Write",
+                            value: String(format: "%.1f ms (BLE GATT)", bleStats.lastWriteMs),
+                            icon: "dot.radiowaves.left.and.right"
+                        )
+                        DiagnosticRow(
+                            title: "CoreBluetooth Last End-to-End",
+                            value: String(format: "%.1f ms (%d sessions reused, %d established)",
+                                          bleStats.lastEndToEndMs,
+                                          bleStats.sessionReuseCount,
+                                          bleStats.sessionEstablishCount),
+                            icon: "speedometer"
+                        )
+                        if bleStats.writeFailures > 0 || bleStats.timeouts > 0 {
+                            DiagnosticRow(
+                                title: "BLE Write Failures / Timeouts",
+                                value: "\(bleStats.writeFailures) write failures, \(bleStats.timeouts) timeouts",
+                                icon: "exclamationmark.circle",
+                                tint: .orange
+                            )
+                        }
+                    } else {
+                        DiagnosticRow(
+                            title: "CoreBluetooth BLE Latency",
+                            value: "Unavailable — no BLE commands sent in this session",
+                            icon: "dot.radiowaves.left.and.right"
+                        )
+                    }
+
+                    let tpSummary = viewModel.trackpadLatencyMetrics.summary()
+                    if tpSummary.count > 0 {
+                        DiagnosticRow(
+                            title: "Trackpad iOS Pipeline (\(tpSummary.count) samples)",
+                            value: String(format: "p50 %.1f ms • p95 %.1f ms • p99 %.1f ms",
+                                          tpSummary.p50Ms, tpSummary.p95Ms, tpSummary.p99Ms),
+                            icon: "hand.draw"
+                        )
+                    } else {
+                        DiagnosticRow(
+                            title: "Trackpad iOS Pipeline",
+                            value: "Unavailable — no trackpad motion measured yet",
+                            icon: "hand.draw"
+                        )
+                    }
+                }
+
+                // MARK: - 5. Activity Timeline
+                Section("Activity Timeline") {
+                    if viewModel.diagnosticTimeline.isEmpty {
+                        Text("No connection or command activity recorded yet.")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(viewModel.diagnosticTimeline) { event in
+                            HStack(alignment: .top, spacing: HandshakeTheme.Spacing.sm) {
+                                Image(systemName: icon(for: event.category))
+                                    .font(.caption)
+                                    .foregroundStyle(color(for: event.category))
+                                    .frame(width: 18, alignment: .center)
+                                    .padding(.top, 2)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(event.summary)
+                                        .font(.caption)
+                                        .foregroundStyle(.primary)
+                                    Text("\(event.category.rawValue) • \(Self.timeFormatter.string(from: event.timestamp))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
                     }
                 }
             }
-            .navigationTitle("Connection Diagnostics")
+            .navigationTitle("Activity & Diagnostics")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        viewModel.refreshTransportAvailability()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(viewModel.isSwitchingTransport)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
                         dismiss()
                     }
+                    .fontWeight(.semibold)
                 }
             }
-            .onAppear {
-                runDiagnosticsProbe()
-            }
+        }
+    }
+
+    private var activeTransportTitle: String {
+        switch viewModel.activeTransport {
+        case .localWiFi: return "Wi-Fi (Local TCP)"
+        case .bluetoothLE: return "Bluetooth Low Energy"
+        case .hybrid: return "Dual Transport"
+        case nil: return "No Active Transport"
         }
     }
 
     private var activeTransportDescription: String {
-        switch viewModel.connectionState {
-        case .connected(let transport, let peer):
-            return "Active via \(transport.rawValue) with \(peer.displayName)"
-        case .connecting(let transport):
-            return "Establishing connection over \(transport.rawValue)..."
-        case .discovering:
-            return "Searching dual transports (Local Wi-Fi + BLE)..."
-        case .disconnected:
-            return "Idle. Reconnects on-demand when commands are dispatched."
-        default:
-            return "Status: \(viewModel.connectionState.statusTitle)"
+        if let mac = viewModel.pairedMac, let active = viewModel.activeTransport {
+            return "Active path to \(mac.displayName) over \(active == .localWiFi ? "Wi-Fi" : "Bluetooth LE")"
+        }
+        return "Status: \(viewModel.connectionState.statusTitle)"
+    }
+
+    private var preferenceLabel: String {
+        switch viewModel.transportPreference {
+        case .automatic: return "Automatic (Wi-Fi Primary, Bluetooth Secondary)"
+        case .localWiFi: return "Manual (Wi-Fi Only)"
+        case .bluetoothLE: return "Manual (Bluetooth Only)"
         }
     }
 
-    private func runDiagnosticsProbe() {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let now = formatter.string(from: Date())
+    private var uptimeDescription: String {
+        guard let connectedAt = viewModel.sessionConnectedAt else {
+            return "Unavailable (not connected)"
+        }
+        let elapsed = max(0, Int(Date().timeIntervalSince(connectedAt)))
+        let mins = elapsed / 60
+        let secs = elapsed % 60
+        return mins > 0 ? "\(mins)m \(secs)s" : "\(secs)s"
+    }
 
-        diagnosticLogs.insert("[\(now)] CoreBluetooth Central initialized", at: 0)
-        if let mac = viewModel.pairedMac {
-            diagnosticLogs.insert("[\(now)] Verified trust pinning for '\(mac.displayName)' (\(mac.shortFingerprint))", at: 0)
+    private var lastCommunicationDescription: String {
+        guard let last = viewModel.lastSuccessfulCommunicationAt else {
+            return "Unavailable (no commands delivered yet)"
+        }
+        return Self.timeFormatter.string(from: last)
+    }
+
+    private func icon(for category: DashboardViewModel.DiagnosticActivityEvent.Category) -> String {
+        switch category {
+        case .connection: return "network"
+        case .transportSwitch: return "arrow.left.arrow.right"
+        case .command: return "paperplane.fill"
+        case .error: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private func color(for category: DashboardViewModel.DiagnosticActivityEvent.Category) -> Color {
+        switch category {
+        case .connection: return .blue
+        case .transportSwitch: return .indigo
+        case .command: return HandshakeTheme.Colors.connected
+        case .error: return .orange
         }
     }
 }
@@ -177,12 +266,13 @@ private struct DiagnosticRow: View {
     let title: String
     let value: String
     let icon: String
+    var tint: Color = .accentColor
 
     var body: some View {
         HStack(spacing: HandshakeTheme.Spacing.sm) {
             Image(systemName: icon)
                 .font(.body)
-                .foregroundStyle(.tint)
+                .foregroundStyle(tint)
                 .frame(width: 24)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -193,7 +283,7 @@ private struct DiagnosticRow: View {
                 Text(value)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(3)
             }
         }
         .padding(.vertical, 2)

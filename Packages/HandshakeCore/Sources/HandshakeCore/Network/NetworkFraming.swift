@@ -69,23 +69,84 @@ public enum NetworkFraming {
         from connection: NWConnection,
         timeoutSeconds: TimeInterval? = nil
     ) async throws -> Data {
-        if let timeout = timeoutSeconds, timeout > 0 {
-            return try await withThrowingTaskGroup(of: Data.self) { group in
-                group.addTask {
-                    try await receiveInternal(from: connection)
+        final class TimeoutGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var completed = false
+            private var workItem: DispatchWorkItem?
+            private var continuation: CheckedContinuation<Data, Error>?
+
+            func setWorkItem(_ item: DispatchWorkItem) {
+                lock.lock()
+                if !completed {
+                    workItem = item
+                } else {
+                    item.cancel()
                 }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                    throw FramingError.connectionTimeout
-                }
-                guard let result = try await group.next() else {
-                    throw FramingError.connectionTimeout
-                }
-                group.cancelAll()
-                return result
+                lock.unlock()
             }
-        } else {
-            return try await receiveInternal(from: connection)
+
+            func setContinuation(_ cont: CheckedContinuation<Data, Error>) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if completed {
+                    return false
+                }
+                continuation = cont
+                return true
+            }
+
+            func takeContinuationIfNotCompleted() -> CheckedContinuation<Data, Error>? {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !completed else { return nil }
+                completed = true
+                workItem?.cancel()
+                workItem = nil
+                let cont = continuation
+                continuation = nil
+                return cont
+            }
+        }
+
+        let gate = TimeoutGate()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard gate.setContinuation(continuation) else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+
+                if let timeout = timeoutSeconds, timeout > 0 {
+                    let timer = DispatchWorkItem {
+                        guard let cont = gate.takeContinuationIfNotCompleted() else { return }
+                        connection.cancel()
+                        cont.resume(throwing: FramingError.connectionTimeout)
+                    }
+                    gate.setWorkItem(timer)
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                        deadline: .now() + timeout,
+                        execute: timer
+                    )
+                }
+
+                Task {
+                    do {
+                        let data = try await receiveInternal(from: connection)
+                        if let cont = gate.takeContinuationIfNotCompleted() {
+                            cont.resume(returning: data)
+                        }
+                    } catch {
+                        if let cont = gate.takeContinuationIfNotCompleted() {
+                            cont.resume(throwing: error)
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            if let cont = gate.takeContinuationIfNotCompleted() {
+                connection.cancel()
+                cont.resume(throwing: CancellationError())
+            }
         }
     }
 

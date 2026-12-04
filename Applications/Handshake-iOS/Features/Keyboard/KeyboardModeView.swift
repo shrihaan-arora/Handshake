@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import HandshakeCore
 
 public struct KeyboardModeView: View {
@@ -16,7 +17,7 @@ public struct KeyboardModeView: View {
             VStack(spacing: HandshakeTheme.Spacing.sm) {
                 // MARK: - Header Status & Device Card
                 HStack(spacing: HandshakeTheme.Spacing.sm) {
-                    Image(systemName: "keyboard.fill")
+                    Image(systemName: viewModel.activeRemoteInputMode == .keyboard ? "keyboard.fill" : "hand.draw.fill")
                         .font(.system(size: 18))
                         .foregroundStyle(Color.accentColor)
 
@@ -52,18 +53,19 @@ public struct KeyboardModeView: View {
                 .padding(.horizontal, HandshakeTheme.Spacing.md)
                 .padding(.top, HandshakeTheme.Spacing.xs)
 
-                // MARK: - Active Typing Canvas Card
-                FocusedInputStreamView(
-                    snapshot: viewModel.keyboardStreamSnapshot,
-                    hasActiveModifiers: !viewModel.activeKeyboardModifiers.isEmpty,
-                    activeModifiersLabel: activeModifiersLabel,
-                    onClear: {
-                        viewModel.clearKeyboardPreview()
-                    },
-                    onTapFocus: {
-                        focusTrigger &+= 1
+                // MARK: - Keyboard / Trackpad Mode Switch
+                Picker(
+                    "Input Mode",
+                    selection: Binding(
+                        get: { viewModel.activeRemoteInputMode },
+                        set: { viewModel.setRemoteInputMode($0) }
+                    )
+                ) {
+                    ForEach(DashboardViewModel.RemoteInputMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
                     }
-                )
+                }
+                .pickerStyle(.segmented)
                 .padding(.horizontal, HandshakeTheme.Spacing.md)
 
                 // MARK: - System Controls (Volume & Brightness)
@@ -98,53 +100,157 @@ public struct KeyboardModeView: View {
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: HandshakeTheme.Radius.md))
                 .padding(.horizontal, HandshakeTheme.Spacing.md)
 
-                // MARK: - Modifier Row (Cmd, Ctrl, Opt, Shift, Fn)
-                HStack(spacing: 6) {
-                    modifierButton(.command, label: "⌘ Cmd")
-                    modifierButton(.control, label: "⌃ Ctrl")
-                    modifierButton(.option, label: "⌥ Opt")
-                    modifierButton(.shift, label: "⇧ Shift")
-                    modifierButton(.fn, label: "fn")
-                }
-                .padding(.horizontal, HandshakeTheme.Spacing.md)
+                if viewModel.activeRemoteInputMode == .keyboard {
+                    // MARK: - Active Typing Canvas Card
+                    FocusedInputStreamView(
+                        snapshot: viewModel.keyboardStreamSnapshot,
+                        hasActiveModifiers: !viewModel.activeKeyboardModifiers.isEmpty,
+                        activeModifiersLabel: activeModifiersLabel,
+                        onClear: {
+                            viewModel.clearKeyboardPreview()
+                        },
+                        onTapFocus: {
+                            focusTrigger &+= 1
+                        }
+                    )
+                    .padding(.horizontal, HandshakeTheme.Spacing.md)
 
-                // MARK: - Special Keys & Arrow Navigation Row
-                HStack(spacing: 6) {
-                    specialKeyButton(.escape, label: "esc")
-                    specialKeyButton(.tab, label: "tab ⇥")
-
-                    Spacer(minLength: 4)
-
-                    // Arrow Navigation Cluster
-                    HStack(spacing: 4) {
-                        arrowButton(.leftArrow, systemImage: "chevron.left", a11y: "Left Arrow")
-                        arrowButton(.upArrow, systemImage: "chevron.up", a11y: "Up Arrow")
-                        arrowButton(.downArrow, systemImage: "chevron.down", a11y: "Down Arrow")
-                        arrowButton(.rightArrow, systemImage: "chevron.right", a11y: "Right Arrow")
+                    // MARK: - Modifier Row (Cmd, Ctrl, Opt, Shift, Fn)
+                    HStack(spacing: 6) {
+                        modifierButton(.command, label: "⌘ Cmd")
+                        modifierButton(.control, label: "⌃ Ctrl")
+                        modifierButton(.option, label: "⌥ Opt")
+                        modifierButton(.shift, label: "⇧ Shift")
+                        modifierButton(.fn, label: "fn")
                     }
+                    .padding(.horizontal, HandshakeTheme.Spacing.md)
 
-                    Spacer(minLength: 4)
+                    // MARK: - Special Keys & Arrow Navigation Row
+                    HStack(spacing: 6) {
+                        specialKeyButton(.escape, label: "esc")
+                        specialKeyButton(.tab, label: "tab ⇥")
 
-                    specialKeyButton(.returnKey, label: "↵", isAccent: true)
-                }
-                .padding(.horizontal, HandshakeTheme.Spacing.md)
+                        Spacer(minLength: 4)
 
-                // Invisible UIKeyInput responder keeping the native keyboard active
-                NativeKeyboardInputView(
-                    focusTrigger: focusTrigger,
-                    onInsert: { text in
-                        viewModel.handleKeyboardInsert(text: text)
-                    },
-                    onDelete: {
-                        viewModel.handleKeyboardDelete()
+                        // Arrow Navigation Cluster
+                        HStack(spacing: 4) {
+                            arrowButton(.leftArrow, systemImage: "chevron.left", a11y: "Left Arrow")
+                            arrowButton(.upArrow, systemImage: "chevron.up", a11y: "Up Arrow")
+                            arrowButton(.downArrow, systemImage: "chevron.down", a11y: "Down Arrow")
+                            arrowButton(.rightArrow, systemImage: "chevron.right", a11y: "Right Arrow")
+                        }
+
+                        Spacer(minLength: 4)
+
+                        specialKeyButton(.returnKey, label: "↵", isAccent: true)
                     }
-                )
-                .frame(height: 1)
-                .opacity(0.01)
+                    .padding(.horizontal, HandshakeTheme.Spacing.md)
 
-                Spacer()
+                    // Invisible UIKeyInput responder keeping the native keyboard active
+                    NativeKeyboardInputView(
+                        focusTrigger: focusTrigger,
+                        onInsert: { text in
+                            viewModel.handleKeyboardInsert(text: text)
+                        },
+                        onDelete: {
+                            viewModel.handleKeyboardDelete()
+                        }
+                    )
+                    .frame(height: 1)
+                    .opacity(0.01)
+
+                    Spacer()
+                } else {
+                    // MARK: - Trackpad Mode
+                    VStack(spacing: HandshakeTheme.Spacing.sm) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "tortoise.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Slider(value: $viewModel.trackpadSensitivity, in: 0.5...3.0, step: 0.1)
+                                .accessibilityLabel("Trackpad Sensitivity")
+                            Image(systemName: "hare.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(String(format: "%.1fx", viewModel.trackpadSensitivity))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                        .padding(.horizontal, HandshakeTheme.Spacing.md)
+
+                        ZStack(alignment: .topTrailing) {
+                            TrackpadSurfaceView(
+                                onMove: { dx, dy in
+                                    viewModel.handleTrackpadMove(dx: dx, dy: dy)
+                                },
+                                onScroll: { sx, sy in
+                                    viewModel.handleTrackpadScroll(sx: sx, sy: sy)
+                                },
+                                onTap: { button in
+                                    viewModel.handleTrackpadTap(button: button)
+                                },
+                                onButtonDown: { button in
+                                    viewModel.handleTrackpadButtonDown(button)
+                                },
+                                onButtonUp: { button in
+                                    viewModel.handleTrackpadButtonUp(button)
+                                },
+                                onCancelled: {
+                                    viewModel.handleTrackpadCancelled()
+                                }
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(
+                                RoundedRectangle(cornerRadius: HandshakeTheme.Radius.md)
+                                    .fill(Color.primary.opacity(0.05))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: HandshakeTheme.Radius.md)
+                                    .stroke(
+                                        viewModel.isTrackpadDragging ? Color.accentColor : HandshakeTheme.Colors.hairline,
+                                        lineWidth: viewModel.isTrackpadDragging ? 1.5 : 1
+                                    )
+                                    .allowsHitTesting(false)
+                            )
+                            .overlay(alignment: .center) {
+                                VStack(spacing: 6) {
+                                    Image(systemName: "hand.draw")
+                                        .font(.title2)
+                                        .foregroundStyle(.tertiary)
+                                    Text("1-finger move • Tap click • 2-finger scroll/right-click • Hold to drag")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 24)
+                                }
+                                .allowsHitTesting(false)
+                            }
+
+                            if viewModel.isTrackpadDragging {
+                                Label("Dragging", systemImage: "hand.pinch.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.accentColor.opacity(0.18), in: Capsule())
+                                    .foregroundStyle(Color.accentColor)
+                                    .padding(10)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .padding(.horizontal, HandshakeTheme.Spacing.md)
+
+                        HStack(spacing: HandshakeTheme.Spacing.sm) {
+                            trackpadMouseButton(title: "Left Click", button: .left)
+                            trackpadMouseButton(title: "Right Click", button: .right)
+                        }
+                        .padding(.horizontal, HandshakeTheme.Spacing.md)
+                        .padding(.bottom, HandshakeTheme.Spacing.sm)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
-            .navigationTitle("Remote Keyboard")
+            .navigationTitle(viewModel.activeRemoteInputMode == .keyboard ? "Remote Keyboard" : "Remote Trackpad")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -158,6 +264,7 @@ public struct KeyboardModeView: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") {
+                        viewModel.handleTrackpadCancelled()
                         viewModel.handleKeyboardDismissTapped()
                         dismiss()
                     }
@@ -168,10 +275,12 @@ public struct KeyboardModeView: View {
                 if newPhase != .active {
                     viewModel.stopRepeatingSystemControl()
                     viewModel.handleReleaseAllKeysTapped()
+                    viewModel.handleTrackpadCancelled()
                 }
             }
             .onDisappear {
                 viewModel.stopRepeatingSystemControl()
+                viewModel.handleTrackpadCancelled()
             }
         }
     }
@@ -269,6 +378,238 @@ public struct KeyboardModeView: View {
             }, perform: {})
             .accessibilityLabel(a11y)
             .accessibilityAddTraits(.isButton)
+    }
+
+    @ViewBuilder
+    private func trackpadMouseButton(title: String, button: TrackpadPayload.MouseButton) -> some View {
+        TrackpadPressButton(
+            title: title,
+            onDown: {
+                viewModel.handleTrackpadButtonDown(button)
+            },
+            onUp: {
+                viewModel.handleTrackpadButtonUp(button)
+            }
+        )
+    }
+}
+
+private struct TrackpadPressButton: View {
+    let title: String
+    let onDown: () -> Void
+    let onUp: () -> Void
+
+    @State private var isPressed = false
+
+    var body: some View {
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(isPressed ? Color.white : Color.primary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .background(
+                isPressed ? Color.accentColor : Color.primary.opacity(0.08),
+                in: RoundedRectangle(cornerRadius: HandshakeTheme.Radius.md)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: HandshakeTheme.Radius.md)
+                    .stroke(isPressed ? Color.accentColor : HandshakeTheme.Colors.hairline, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: HandshakeTheme.Radius.md))
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        if !isPressed {
+                            isPressed = true
+                            onDown()
+                        }
+                    }
+                    .onEnded { _ in
+                        if isPressed {
+                            isPressed = false
+                            onUp()
+                        }
+                    }
+            )
+            .accessibilityAddTraits(.isButton)
+    }
+}
+
+private struct TrackpadSurfaceView: UIViewRepresentable {
+    let onMove: (Double, Double) -> Void
+    let onScroll: (Double, Double) -> Void
+    let onTap: (TrackpadPayload.MouseButton) -> Void
+    let onButtonDown: (TrackpadPayload.MouseButton) -> Void
+    let onButtonUp: (TrackpadPayload.MouseButton) -> Void
+    let onCancelled: () -> Void
+
+    func makeUIView(context: Context) -> TrackpadTouchUIView {
+        let view = TrackpadTouchUIView()
+        view.onMove = onMove
+        view.onScroll = onScroll
+        view.onTap = onTap
+        view.onButtonDown = onButtonDown
+        view.onButtonUp = onButtonUp
+        view.onCancelled = onCancelled
+        return view
+    }
+
+    func updateUIView(_ uiView: TrackpadTouchUIView, context: Context) {
+        uiView.onMove = onMove
+        uiView.onScroll = onScroll
+        uiView.onTap = onTap
+        uiView.onButtonDown = onButtonDown
+        uiView.onButtonUp = onButtonUp
+        uiView.onCancelled = onCancelled
+    }
+}
+
+private final class TrackpadTouchUIView: UIView {
+    var onMove: ((Double, Double) -> Void)?
+    var onScroll: ((Double, Double) -> Void)?
+    var onTap: ((TrackpadPayload.MouseButton) -> Void)?
+    var onButtonDown: ((TrackpadPayload.MouseButton) -> Void)?
+    var onButtonUp: ((TrackpadPayload.MouseButton) -> Void)?
+    var onCancelled: (() -> Void)?
+
+    private var activeTouches: Set<UITouch> = []
+    private var maxTouchCount: Int = 0
+    private var gestureStartTime: TimeInterval = 0
+    private var totalDistance: CGFloat = 0
+    private var isDraggingLeft: Bool = false
+    private var dragTimer: Timer?
+
+    private let lightFeedback = UIImpactFeedbackGenerator(style: .light)
+    private let mediumFeedback = UIImpactFeedbackGenerator(style: .medium)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = true
+        backgroundColor = .clear
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let wasEmpty = activeTouches.isEmpty
+        for touch in touches {
+            activeTouches.insert(touch)
+        }
+        maxTouchCount = max(maxTouchCount, activeTouches.count)
+
+        if wasEmpty {
+            gestureStartTime = ProcessInfo.processInfo.systemUptime
+            totalDistance = 0
+            lightFeedback.prepare()
+            mediumFeedback.prepare()
+        }
+        print("[TrackpadDiag][Touch] touchesBegan active=\(activeTouches.count) max=\(maxTouchCount)")
+
+        if activeTouches.count == 1 && !isDraggingLeft {
+            scheduleDragTimer()
+        } else {
+            cancelDragTimer()
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !activeTouches.isEmpty else { return }
+
+        if activeTouches.count == 1, let touch = touches.first {
+            let current = touch.location(in: self)
+            let previous = touch.previousLocation(in: self)
+            let dx = Double(current.x - previous.x)
+            let dy = Double(current.y - previous.y)
+            let stepDistance = hypot(current.x - previous.x, current.y - previous.y)
+            totalDistance += stepDistance
+
+            if totalDistance > 10 && !isDraggingLeft {
+                cancelDragTimer()
+            }
+
+            if dx != 0 || dy != 0 {
+                onMove?(dx, dy)
+            }
+        } else if activeTouches.count >= 2 {
+            cancelDragTimer()
+            var sumDX: CGFloat = 0
+            var sumDY: CGFloat = 0
+            var count: CGFloat = 0
+            for touch in activeTouches {
+                let current = touch.location(in: self)
+                let previous = touch.previousLocation(in: self)
+                sumDX += current.x - previous.x
+                sumDY += current.y - previous.y
+                count += 1
+            }
+            if count > 0 {
+                let avgDX = sumDX / count
+                let avgDY = sumDY / count
+                totalDistance += hypot(avgDX, avgDY)
+                if avgDX != 0 || avgDY != 0 {
+                    onScroll?(Double(avgDX), Double(avgDY))
+                }
+            }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            activeTouches.remove(touch)
+        }
+
+        if activeTouches.isEmpty {
+            cancelDragTimer()
+            if isDraggingLeft {
+                isDraggingLeft = false
+                onButtonUp?(.left)
+            } else {
+                let elapsed = ProcessInfo.processInfo.systemUptime - gestureStartTime
+                if elapsed < 0.25 {
+                    if maxTouchCount == 1 && totalDistance < 10 {
+                        lightFeedback.impactOccurred()
+                        onTap?(.left)
+                    } else if maxTouchCount == 2 && totalDistance < 14 {
+                        mediumFeedback.impactOccurred()
+                        onTap?(.right)
+                    }
+                }
+            }
+            maxTouchCount = 0
+            totalDistance = 0
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        cancelDragTimer()
+        activeTouches.removeAll()
+        maxTouchCount = 0
+        totalDistance = 0
+        if isDraggingLeft {
+            isDraggingLeft = false
+        }
+        onCancelled?()
+    }
+
+    private func scheduleDragTimer() {
+        cancelDragTimer()
+        dragTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            guard self.activeTouches.count == 1,
+                  self.maxTouchCount == 1,
+                  self.totalDistance <= 10,
+                  !self.isDraggingLeft else { return }
+            self.isDraggingLeft = true
+            self.mediumFeedback.impactOccurred()
+            self.onButtonDown?(.left)
+        }
+    }
+
+    private func cancelDragTimer() {
+        dragTimer?.invalidate()
+        dragTimer = nil
     }
 }
 

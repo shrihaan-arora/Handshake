@@ -3,6 +3,16 @@ import Network
 import CryptoKit
 @preconcurrency import CoreBluetooth
 
+/// User/session transport selection policy.
+public enum TransportPreference: String, Sendable, Equatable {
+    /// Automatic priority: Primary Wi-Fi, Secondary Bluetooth LE.
+    case automatic
+    /// Manual override: use local Wi-Fi only (no silent BLE fallback).
+    case localWiFi
+    /// Manual override: use Bluetooth LE only (no silent Wi-Fi fallback).
+    case bluetoothLE
+}
+
 /// Local peer-to-peer TCP client for the iPhone application.
 /// Connects to a paired Mac companion on demand, issues signed command envelopes,
 /// awaits verified cryptographic acknowledgments, and terminates immediately.
@@ -37,6 +47,21 @@ public final class HandshakeClient: Sendable {
     private let clientIdentity: CryptoIdentity
     private let sequenceCounter: SequenceCounter
     private let persistentBLEClient: BLECentralClient
+    private let persistentTrackpadCoordinator: PersistentTrackpadSessionCoordinator
+    private let transportPreferenceLock = NSLock()
+    private var _transportPreference: TransportPreference = .automatic
+
+    public func setTransportPreference(_ preference: TransportPreference) {
+        transportPreferenceLock.lock()
+        _transportPreference = preference
+        transportPreferenceLock.unlock()
+    }
+
+    public func currentTransportPreference() -> TransportPreference {
+        transportPreferenceLock.lock()
+        defer { transportPreferenceLock.unlock() }
+        return _transportPreference
+    }
 
     public init(
         clientIdentity: CryptoIdentity,
@@ -48,11 +73,17 @@ public final class HandshakeClient: Sendable {
             clientIdentity: clientIdentity,
             sequenceCounter: sequenceCounter
         )
+        self.persistentTrackpadCoordinator = PersistentTrackpadSessionCoordinator()
     }
 
     /// Cleanly disconnects any persistent BLE session/peripheral held for fallback commands.
     public func disconnectBLE() {
         persistentBLEClient.disconnect()
+    }
+
+    /// Cleanly disconnects any persistent Wi-Fi TCP trackpad session.
+    public func disconnectPersistentWiFiSession() async {
+        await persistentTrackpadCoordinator.disconnectWiFi()
     }
 
     // MARK: - Discovery
@@ -450,14 +481,22 @@ public final class HandshakeClient: Sendable {
         let initData = try JSONEncoder().encode(sessionInit)
         try await NetworkFraming.send(data: initData, over: connection)
 
-        // Receive framed SessionResponse
-        let respBytes = try await NetworkFraming.receive(from: connection)
+        // Receive framed SessionResponse (bounded timeout)
+        let respBytes = try await NetworkFraming.receive(from: connection, timeoutSeconds: 15.0)
 
-        // Check if server rejected handshake
+        // Check if server rejected handshake (must be authenticated by the expected trusted host)
         if let ack = try? JSONDecoder().decode(CommandAcknowledgment.self, from: respBytes) {
+            guard Self.verifyAcknowledgment(
+                ack,
+                expectedCommandId: sessionId,
+                expectedHostPublicKeyHex: trustedHostPublicKeyHex
+            ) else {
+                throw ClientError.connectionFailed("Unverified session rejection from untrusted peer")
+            }
             if case .rejected(let reason) = ack.status {
                 throw ClientError.commandRejected(reason)
             }
+            throw ClientError.invalidAcknowledgment
         }
 
         let sessionResponse = try JSONDecoder().decode(SessionResponse.self, from: respBytes)
@@ -506,6 +545,326 @@ public final class HandshakeClient: Sendable {
             clientToHostNonceSalt: keys.clientNonceSalt,
             hostToClientNonceSalt: keys.hostNonceSalt
         )
+    }
+
+    static func verifyAcknowledgment(
+        _ ack: CommandAcknowledgment,
+        expectedCommandId: UUID,
+        expectedHostPublicKeyHex: String
+    ) -> Bool {
+        let expectedKey = expectedHostPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ackKey = ack.hostIdentity.publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ack.commandId == expectedCommandId,
+              HandshakeTime.isTimestampValid(ack.timestampMilliseconds),
+              !expectedKey.isEmpty,
+              ackKey == expectedKey,
+              let sigData = Data(hexString: ack.signatureHex) else {
+            return false
+        }
+        return CryptoIdentity.verify(
+            signatureRaw: sigData,
+            for: ack.signablePayload,
+            publicKeyHex: expectedHostPublicKeyHex
+        )
+    }
+
+    /// Returns true if the persistent BLE client already holds an authenticated session for `targetMac`.
+    public func hasActivePersistentBLESession(for targetMac: DeviceIdentity) -> Bool {
+        persistentBLEClient.hasActiveAuthenticatedSession(forHostPublicKeyHex: targetMac.publicKeyHex)
+    }
+
+    /// Explicitly establishes and authenticates a persistent BLE session once for `targetMac`.
+    /// Reuses any already-active authenticated BLE session without reconnecting.
+    @discardableResult
+    public func ensurePersistentBLESession(
+        for targetMac: DeviceIdentity,
+        masterPSK: SymmetricKey?,
+        preSharedKeyHex: String? = nil,
+        timeoutSeconds: TimeInterval = 4.0
+    ) async -> Bool {
+        if persistentBLEClient.hasActiveAuthenticatedSession(forHostPublicKeyHex: targetMac.publicKeyHex) {
+            print("[TrackpadDiag][Client] ensurePersistentBLE stage=reused target=\(targetMac.publicKeyHex.prefix(8))")
+            return true
+        }
+
+        return await persistentTrackpadCoordinator.withSerializedBLEEstablish {
+            if self.persistentBLEClient.hasActiveAuthenticatedSession(forHostPublicKeyHex: targetMac.publicKeyHex) {
+                print("[TrackpadDiag][Client] ensurePersistentBLE stage=reused_after_wait")
+                return true
+            }
+            do {
+                print("[TrackpadDiag][Client] ble_establish_started target=\(targetMac.publicKeyHex.prefix(8))")
+                let peripheral = try await self.persistentBLEClient.discoverAndConnect(
+                    targetPeerPublicKeyHex: targetMac.publicKeyHex,
+                    timeoutSeconds: timeoutSeconds
+                )
+                print("[TrackpadDiag][Client] ble_discovery_completed")
+                let probePayload = TrackpadPayload(
+                    action: .releaseAllButtons,
+                    sequenceNumber: 0,
+                    sessionId: "ble-auth-\(UUID().uuidString.prefix(8))"
+                )
+                let ack = try await self.persistentBLEClient.sendCommand(
+                    .trackpadEvent,
+                    to: peripheral,
+                    trustedHost: targetMac,
+                    parameters: probePayload.toParameters(),
+                    preSharedKeyHex: preSharedKeyHex,
+                    masterPSK: masterPSK,
+                    useFreshSession: true
+                )
+                let ok = (ack.status == .executed || ack.status == .accepted)
+                print("[TrackpadDiag][Client] ble_auth_result ok=\(ok) status=\(ack.status)")
+                return ok
+            } catch {
+                print("[TrackpadDiag][Client] ble_establish_failed reason=\(error.localizedDescription)")
+                self.persistentBLEClient.disconnect()
+                return false
+            }
+        }
+    }
+
+    public enum TrackpadMotionSendResult: Sendable, Equatable {
+        case sent
+        case backpressure
+        case unavailable
+    }
+
+    public func isBLEFastPathWritable(for targetMac: DeviceIdentity) -> Bool {
+        persistentBLEClient.hasActiveAuthenticatedSession(forHostPublicKeyHex: targetMac.publicKeyHex)
+            && persistentBLEClient.isReadyForUnacknowledgedWrite
+    }
+
+    public func setBLEWriteReadyHandler(_ handler: (@Sendable () -> Void)?) {
+        persistentBLEClient.setWriteWithoutResponseReadyHandler(handler)
+    }
+
+    public func bleTrackpadMetricsSummary() -> (seal: TrackpadPerfMetrics.PercentileSummary, bleWrite: TrackpadPerfMetrics.PercentileSummary) {
+        (persistentBLEClient.trackpadSealMetrics.summary(), persistentBLEClient.trackpadBLEWriteMetrics.summary())
+    }
+
+    public func bleTransportMetricsSnapshot() -> BLETransportMetricsSnapshot {
+        persistentBLEClient.metricsSnapshot()
+    }
+
+    /// Sends an unacknowledged trackpad motion/scroll update over the active authenticated
+    /// BLE session without Wi-Fi fallback or blocking ACK wait, distinguishing backpressure from disconnect.
+    public func sendUnacknowledgedTrackpadMotionWithResult(
+        _ commandType: CommandType,
+        to targetMac: DeviceIdentity,
+        parameters: [String: String]
+    ) async -> TrackpadMotionSendResult {
+        guard commandType.isUnacknowledgedFastPath,
+              persistentBLEClient.hasActiveAuthenticatedSession(forHostPublicKeyHex: targetMac.publicKeyHex) else {
+            return .unavailable
+        }
+        do {
+            try await persistentBLEClient.sendUnacknowledgedTrackpadCommand(
+                commandType,
+                trustedHost: targetMac,
+                parameters: parameters
+            )
+            return .sent
+        } catch let bleErr as BLETransportError where bleErr == .backpressure {
+            return .backpressure
+        } catch {
+            print("[TrackpadDiag][Client] ble_fast_path_send_failed cmd=\(commandType.rawValue) error=\(error.localizedDescription)")
+            return .unavailable
+        }
+    }
+
+    /// Sends an unacknowledged trackpad motion/scroll update over the active authenticated
+    /// BLE session without Wi-Fi fallback or blocking ACK wait. Returns `false` if no active
+    /// BLE session is ready or if backpressure timed out.
+    public func sendUnacknowledgedTrackpadMotion(
+        _ commandType: CommandType,
+        to targetMac: DeviceIdentity,
+        parameters: [String: String]
+    ) async -> Bool {
+        await sendUnacknowledgedTrackpadMotionWithResult(commandType, to: targetMac, parameters: parameters) == .sent
+    }
+
+    // MARK: - Persistent Wi-Fi Trackpad Session
+
+    public func hasActivePersistentWiFiSession(for targetMac: DeviceIdentity) async -> Bool {
+        await persistentTrackpadCoordinator.hasActiveWiFiSession(forHostPublicKeyHex: targetMac.publicKeyHex)
+    }
+
+    public func ensurePersistentWiFiSession(
+        for targetMac: DeviceIdentity,
+        masterPSK: SymmetricKey?,
+        preSharedKeyHex: String? = nil,
+        timeoutSeconds: TimeInterval = 2.0
+    ) async throws {
+        try Task.checkCancellation()
+        try await persistentTrackpadCoordinator.withSerializedWiFiEstablish(
+            forHostPublicKeyHex: targetMac.publicKeyHex
+        ) {
+            try Task.checkCancellation()
+            print("[TrackpadDiag][Client] wifi_discovery_started")
+            let (endpoint, _) = try await self.discoverMac(
+                serviceType: "_handshake._tcp",
+                targetPeer: targetMac,
+                timeoutSeconds: timeoutSeconds
+            )
+            try Task.checkCancellation()
+            print("[TrackpadDiag][Client] wifi_discovery_completed")
+            try await self.establishWiFiSessionDirect(
+                toEndpoint: endpoint,
+                trustedHost: targetMac,
+                masterPSK: masterPSK,
+                preSharedKeyHex: preSharedKeyHex,
+                timeoutSeconds: timeoutSeconds
+            )
+        }
+    }
+
+    func ensurePersistentWiFiSession(
+        toEndpoint endpoint: NWEndpoint,
+        trustedHost: DeviceIdentity,
+        masterPSK: SymmetricKey?,
+        preSharedKeyHex: String? = nil,
+        timeoutSeconds: TimeInterval = 2.0
+    ) async throws {
+        try Task.checkCancellation()
+        try await persistentTrackpadCoordinator.withSerializedWiFiEstablish(
+            forHostPublicKeyHex: trustedHost.publicKeyHex
+        ) {
+            try Task.checkCancellation()
+            try await self.establishWiFiSessionDirect(
+                toEndpoint: endpoint,
+                trustedHost: trustedHost,
+                masterPSK: masterPSK,
+                preSharedKeyHex: preSharedKeyHex,
+                timeoutSeconds: timeoutSeconds
+            )
+        }
+    }
+
+    private func establishWiFiSessionDirect(
+        toEndpoint endpoint: NWEndpoint,
+        trustedHost: DeviceIdentity,
+        masterPSK: SymmetricKey?,
+        preSharedKeyHex: String?,
+        timeoutSeconds: TimeInterval
+    ) async throws {
+        let resolvedPSK = Self.resolveMasterPSK(masterPSK: masterPSK, preSharedKeyHex: preSharedKeyHex)
+        try await persistentTrackpadCoordinator.ensureWiFiSession(
+            endpoint: endpoint,
+            trustedHostPublicKeyHex: trustedHost.publicKeyHex,
+            timeoutSeconds: timeoutSeconds,
+            connector: { conn, queue, timeout in
+                try await self.connect(connection: conn, queue: queue, timeoutSeconds: timeout)
+            },
+            handshaker: { conn, hostKeyHex in
+                try await self.performSessionHandshake(
+                    connection: conn,
+                    trustedHostPublicKeyHex: hostKeyHex,
+                    masterPSK: resolvedPSK
+                )
+            }
+        )
+    }
+
+    public func sendTrackpadOverPersistentWiFi(
+        _ commandType: CommandType,
+        to targetMac: DeviceIdentity,
+        parameters: [String: String],
+        masterPSK: SymmetricKey?,
+        preSharedKeyHex: String? = nil
+    ) async throws -> CommandAcknowledgment {
+        if !(await persistentTrackpadCoordinator.hasActiveWiFiSession(forHostPublicKeyHex: targetMac.publicKeyHex)) {
+            try await ensurePersistentWiFiSession(
+                for: targetMac,
+                masterPSK: masterPSK,
+                preSharedKeyHex: preSharedKeyHex
+            )
+        }
+        return try await sendTrackpadOverActiveWiFiSession(
+            commandType,
+            trustedHostPublicKeyHex: targetMac.publicKeyHex,
+            parameters: parameters
+        )
+    }
+
+    func sendTrackpadOverPersistentWiFi(
+        _ commandType: CommandType,
+        toEndpoint endpoint: NWEndpoint,
+        trustedHost: DeviceIdentity,
+        parameters: [String: String],
+        masterPSK: SymmetricKey?,
+        preSharedKeyHex: String? = nil
+    ) async throws -> CommandAcknowledgment {
+        if !(await persistentTrackpadCoordinator.hasActiveWiFiSession(forHostPublicKeyHex: trustedHost.publicKeyHex)) {
+            try await ensurePersistentWiFiSession(
+                toEndpoint: endpoint,
+                trustedHost: trustedHost,
+                masterPSK: masterPSK,
+                preSharedKeyHex: preSharedKeyHex
+            )
+        }
+        return try await sendTrackpadOverActiveWiFiSession(
+            commandType,
+            trustedHostPublicKeyHex: trustedHost.publicKeyHex,
+            parameters: parameters
+        )
+    }
+
+    private func sendTrackpadOverActiveWiFiSession(
+        _ commandType: CommandType,
+        trustedHostPublicKeyHex: String,
+        parameters: [String: String]
+    ) async throws -> CommandAcknowledgment {
+        let clientIdentity = self.clientIdentity
+        return try await persistentTrackpadCoordinator.sendOnWiFiSession(
+            trustedHostPublicKeyHex: trustedHostPublicKeyHex
+        ) { state in
+            let commandMessage = CommandMessage(
+                command: commandType,
+                timestamp: Date(),
+                validityWindowSeconds: commandType.isUnacknowledgedFastPath ? 5.0 : 30.0,
+                parameters: parameters
+            )
+            let seq = await state.sequenceCounter.nextOutgoing()
+            let envelope = try SecureChannel.seal(
+                message: commandMessage,
+                sequenceNumber: seq,
+                senderIdentity: clientIdentity,
+                recipientPublicKeyHex: trustedHostPublicKeyHex,
+                sessionKey: state.session.clientToHostKey,
+                nonceSalt: state.session.clientToHostNonceSalt
+            )
+            let envelopeData = try JSONEncoder().encode(envelope)
+            try await NetworkFraming.send(data: envelopeData, over: state.connection)
+
+            let responseData = try await NetworkFraming.receive(from: state.connection, timeoutSeconds: 5.0)
+            let ack = try JSONDecoder().decode(CommandAcknowledgment.self, from: responseData)
+            guard Self.verifyAcknowledgment(
+                ack,
+                expectedCommandId: commandMessage.id,
+                expectedHostPublicKeyHex: trustedHostPublicKeyHex
+            ) else {
+                throw ClientError.invalidAcknowledgment
+            }
+            switch ack.status {
+            case .received, .authenticated, .authorized, .accepted, .sleepRequestIssued, .physicalSleepObserved, .executed:
+                return ack
+            case .rejected(let reason):
+                throw ClientError.commandRejected(reason)
+            case .failed(let reason):
+                throw ClientError.executionFailed(reason)
+            }
+        }
+    }
+
+    private static func resolveMasterPSK(masterPSK: SymmetricKey?, preSharedKeyHex: String?) -> SymmetricKey? {
+        if let masterPSK {
+            return masterPSK
+        }
+        if let hex = preSharedKeyHex, let data = Data(hexString: hex), data.count == 32 {
+            return SymmetricKey(data: data)
+        }
+        return nil
     }
 
     // MARK: - Dual-Transport Automatic Fallback
@@ -559,9 +918,12 @@ public final class HandshakeClient: Sendable {
         onStateChange: (@Sendable (ConnectionState) -> Void)? = nil,
         bleCommandExecutor: BLECommandExecutor?
     ) async throws -> (acknowledgment: CommandAcknowledgment, transport: TransportType) {
+        let preference = currentTransportPreference()
+
         // Fast-path: reuse an already-connected, authenticated BLE session for sustained
-        // keyboard input and system controls so rapid interactions avoid repeated Wi-Fi timeouts.
-        if (commandType == .keyboardInput || commandType.isSystemMediaControl),
+        // keyboard, system control, and trackpad input when automatic or manual BLE is active.
+        if preference != .localWiFi,
+           (commandType == .keyboardInput || commandType.isSystemMediaControl || commandType.isTrackpadControl),
            bleCommandExecutor == nil,
            persistentBLEClient.hasActiveAuthenticatedSession(forHostPublicKeyHex: targetMac.publicKeyHex) {
             do {
@@ -622,41 +984,48 @@ public final class HandshakeClient: Sendable {
             }
         }
 
-        // 1. Preferred local TCP transport
-        onStateChange?(.connecting(transport: .localWiFi))
-        do {
-            let (endpoint, _) = try await discoverMac(
-                serviceType: "_handshake._tcp",
-                targetPeer: targetMac,
-                timeoutSeconds: wiFiTimeoutSeconds,
-                onStateChange: onStateChange
-            )
-            let ack = try await sendCommand(
-                commandType,
-                to: endpoint,
-                trustedHostPublicKeyHex: targetMac.publicKeyHex,
-                parameters: parameters,
-                preSharedKeyHex: preSharedKeyHex,
-                masterPSK: masterPSK,
-                useFreshSession: useFreshSession,
-                onStateChange: onStateChange
-            )
-            return (ack, .localWiFi)
-        } catch let error as ClientError {
-            // Only an unreachable TCP transport may fall back to BLE. A trusted
-            // peer rejection or an invalid signed response is diagnostic, not a
-            // discovery failure, and must not be reported as "Mac Unavailable".
-            switch error {
-            case .macNotFound, .timeout, .connectionFailed:
-                break
-            case .invalidAcknowledgment, .commandRejected, .executionFailed:
+        // 1. Preferred local TCP transport (skipped when user manually locked Bluetooth LE)
+        if preference != .bluetoothLE {
+            onStateChange?(.connecting(transport: .localWiFi))
+            do {
+                let (endpoint, _) = try await discoverMac(
+                    serviceType: "_handshake._tcp",
+                    targetPeer: targetMac,
+                    timeoutSeconds: wiFiTimeoutSeconds,
+                    onStateChange: onStateChange
+                )
+                let ack = try await sendCommand(
+                    commandType,
+                    to: endpoint,
+                    trustedHostPublicKeyHex: targetMac.publicKeyHex,
+                    parameters: parameters,
+                    preSharedKeyHex: preSharedKeyHex,
+                    masterPSK: masterPSK,
+                    useFreshSession: useFreshSession,
+                    onStateChange: onStateChange
+                )
+                return (ack, .localWiFi)
+            } catch let error as ClientError {
+                if preference == .localWiFi {
+                    throw error
+                }
+                // Only an unreachable TCP transport may fall back to BLE in automatic mode.
+                switch error {
+                case .macNotFound, .timeout, .connectionFailed:
+                    break
+                case .invalidAcknowledgment, .commandRejected, .executionFailed:
+                    throw error
+                }
+            } catch {
                 throw error
             }
-        } catch {
-            throw error
         }
 
-        // 2. Automatic Bluetooth LE Fallback (reusing persistent CBCentralManager & GATT connection)
+        if preference == .localWiFi {
+            throw ClientError.macNotFound
+        }
+
+        // 2. Bluetooth LE (automatic fallback or explicit manual selection)
         onStateChange?(.connecting(transport: .bluetoothLE))
         if let bleCommandExecutor {
             do {
@@ -796,17 +1165,16 @@ public final class HandshakeClient: Sendable {
         // Envelope delivered to network socket; host Mac is executing
         onStateChange?(.executingCommand(commandType))
 
-        // 6. Receive framed acknowledgment
-        let responseData = try await NetworkFraming.receive(from: connection)
+        // 6. Receive framed acknowledgment (bounded timeout)
+        let responseData = try await NetworkFraming.receive(from: connection, timeoutSeconds: 15.0)
         let ack = try JSONDecoder().decode(CommandAcknowledgment.self, from: responseData)
 
-        // 7. Verify Mac's digital signature over acknowledgment
-        guard let sigData = Data(hexString: ack.signatureHex),
-              CryptoIdentity.verify(
-                signatureRaw: sigData,
-                for: ack.signablePayload,
-                publicKeyHex: ack.hostIdentity.publicKeyHex
-              ) else {
+        // 7. Verify commandId, timestamp freshness, pinned host identity, and Mac ECDSA signature
+        guard Self.verifyAcknowledgment(
+            ack,
+            expectedCommandId: commandMessage.id,
+            expectedHostPublicKeyHex: trustedHostPublicKeyHex
+        ) else {
             onStateChange?(.commandFailed(reason: "Invalid Mac cryptographic signature"))
             throw ClientError.invalidAcknowledgment
         }
@@ -1008,15 +1376,14 @@ public final class CommandSession: Sendable {
 
         onStateChange?(.executingCommand(commandType))
 
-        let responseData = try await NetworkFraming.receive(from: connection)
+        let responseData = try await NetworkFraming.receive(from: connection, timeoutSeconds: 15.0)
         let ack = try JSONDecoder().decode(CommandAcknowledgment.self, from: responseData)
 
-        guard let sigData = Data(hexString: ack.signatureHex),
-              CryptoIdentity.verify(
-                signatureRaw: sigData,
-                for: ack.signablePayload,
-                publicKeyHex: ack.hostIdentity.publicKeyHex
-              ) else {
+        guard HandshakeClient.verifyAcknowledgment(
+            ack,
+            expectedCommandId: commandMessage.id,
+            expectedHostPublicKeyHex: trustedHost.publicKeyHex
+        ) else {
             onStateChange?(.commandFailed(reason: "Invalid Mac cryptographic signature"))
             throw HandshakeClient.ClientError.invalidAcknowledgment
         }
@@ -1071,5 +1438,215 @@ private final class ResumeLock: @unchecked Sendable {
             return true
         }
         return false
+    }
+}
+
+// MARK: - Persistent Trackpad Session Coordinator
+
+private actor PersistentTrackpadSessionCoordinator {
+    struct WiFiSessionState {
+        let epoch: UInt64
+        let connection: NWConnection
+        let endpoint: NWEndpoint
+        let hostPublicKeyHex: String
+        let session: EstablishedSession
+        let sequenceCounter: SequenceCounter
+    }
+
+    private var wifiState: WiFiSessionState?
+    private var wifiEpoch: UInt64 = 0
+    private var inFlightBLETask: Task<Bool, Never>?
+    private var inFlightWiFiTask: Task<Void, Error>?
+    private var inFlightWiFiHostKeyHex: String?
+    private var inFlightWiFiWaiters: Int = 0
+
+    func withSerializedBLEEstablish(_ operation: @escaping @Sendable () async -> Bool) async -> Bool {
+        if let existing = inFlightBLETask {
+            return await existing.value
+        }
+        let task = Task {
+            await operation()
+        }
+        inFlightBLETask = task
+        let result = await task.value
+        inFlightBLETask = nil
+        return result
+    }
+
+    func withSerializedWiFiEstablish(
+        forHostPublicKeyHex hostKeyHex: String,
+        operation: @escaping @Sendable () async throws -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        let normalized = hostKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if hasActiveWiFiSession(forHostPublicKeyHex: normalized) {
+            print("[TrackpadDiag][Client] ensurePersistentWiFi stage=reused")
+            return
+        }
+        let task: Task<Void, Error>
+        if let existing = inFlightWiFiTask, inFlightWiFiHostKeyHex == normalized {
+            task = existing
+        } else {
+            inFlightWiFiTask?.cancel()
+            let created = Task {
+                try await operation()
+            }
+            inFlightWiFiTask = created
+            inFlightWiFiHostKeyHex = normalized
+            inFlightWiFiWaiters = 0
+            task = created
+        }
+
+        inFlightWiFiWaiters += 1
+        defer {
+            inFlightWiFiWaiters = max(0, inFlightWiFiWaiters - 1)
+            if inFlightWiFiWaiters == 0, inFlightWiFiHostKeyHex == normalized {
+                inFlightWiFiTask = nil
+                inFlightWiFiHostKeyHex = nil
+            }
+        }
+
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task {
+                await self.handleWiFiWaiterCancelled(forHostPublicKeyHex: normalized)
+            }
+        }
+    }
+
+    private func handleWiFiWaiterCancelled(forHostPublicKeyHex normalized: String) {
+        guard inFlightWiFiHostKeyHex == normalized else { return }
+        if inFlightWiFiWaiters <= 1 {
+            inFlightWiFiTask?.cancel()
+        }
+    }
+
+    func hasActiveWiFiSession(forHostPublicKeyHex hostKeyHex: String) -> Bool {
+        let normalized = hostKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let state = wifiState,
+              state.hostPublicKeyHex == normalized,
+              !state.session.isExpired(),
+              state.connection.state == .ready else {
+            return false
+        }
+        return true
+    }
+
+    func ensureWiFiSession(
+        endpoint: NWEndpoint,
+        trustedHostPublicKeyHex: String,
+        timeoutSeconds: TimeInterval,
+        connector: @Sendable (NWConnection, DispatchQueue, TimeInterval) async throws -> Void,
+        handshaker: @Sendable (NWConnection, String) async throws -> EstablishedSession
+    ) async throws {
+        try Task.checkCancellation()
+        let normalized = trustedHostPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let state = wifiState,
+           state.hostPublicKeyHex == normalized,
+           !state.session.isExpired(),
+           state.connection.state == .ready {
+            print("[TrackpadDiag][Client] persistent_wifi stage=reused")
+            return
+        }
+
+        disconnectWiFiStateOnly()
+        wifiEpoch &+= 1
+        let myEpoch = wifiEpoch
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.enableKeepalive = true
+        tcpOptions.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        params.prohibitedInterfaceTypes = [.cellular]
+        let connection = NWConnection(to: endpoint, using: params)
+        let queue = DispatchQueue(label: "com.handshake.client.trackpad.wifi", qos: .userInteractive)
+
+        do {
+            try await connector(connection, queue, timeoutSeconds)
+            try Task.checkCancellation()
+            guard myEpoch == wifiEpoch else {
+                connection.cancel()
+                throw CancellationError()
+            }
+            print("[TrackpadDiag][Client] wifi_tcp_ready")
+
+            let session = try await handshaker(connection, trustedHostPublicKeyHex)
+            try Task.checkCancellation()
+            guard myEpoch == wifiEpoch else {
+                connection.cancel()
+                throw CancellationError()
+            }
+
+            wifiState = WiFiSessionState(
+                epoch: myEpoch,
+                connection: connection,
+                endpoint: endpoint,
+                hostPublicKeyHex: normalized,
+                session: session,
+                sequenceCounter: SequenceCounter()
+            )
+            print("[TrackpadDiag][Client] wifi_session_stored")
+        } catch {
+            connection.cancel()
+            if wifiState?.epoch == myEpoch {
+                wifiState = nil
+            }
+            print("[TrackpadDiag][Client] wifi_session_failed reason=\(error.localizedDescription)")
+            throw error
+        }
+    }
+
+    func sendOnWiFiSession(
+        trustedHostPublicKeyHex: String,
+        operation: (WiFiSessionState) async throws -> CommandAcknowledgment
+    ) async throws -> CommandAcknowledgment {
+        let normalized = trustedHostPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let state = wifiState,
+              state.hostPublicKeyHex == normalized,
+              !state.session.isExpired() else {
+            disconnectWiFiStateOnly()
+            throw HandshakeClient.ClientError.connectionFailed("Persistent Wi-Fi session unavailable")
+        }
+        let capturedEpoch = state.epoch
+        do {
+            return try await operation(state)
+        } catch let clientErr as HandshakeClient.ClientError {
+            switch clientErr {
+            case .commandRejected, .executionFailed:
+                throw clientErr
+            case .invalidAcknowledgment, .macNotFound, .timeout, .connectionFailed:
+                disconnectWiFiIfEpoch(capturedEpoch)
+                throw clientErr
+            }
+        } catch {
+            disconnectWiFiIfEpoch(capturedEpoch)
+            throw error
+        }
+    }
+
+    func disconnectWiFi() {
+        inFlightWiFiTask?.cancel()
+        inFlightWiFiTask = nil
+        inFlightWiFiHostKeyHex = nil
+        disconnectWiFiStateOnly()
+    }
+
+    private func disconnectWiFiStateOnly() {
+        wifiEpoch &+= 1
+        if let state = wifiState {
+            state.connection.cancel()
+            wifiState = nil
+            print("[TrackpadDiag][Client] persistent_wifi stage=disconnected")
+        }
+    }
+
+    private func disconnectWiFiIfEpoch(_ epoch: UInt64) {
+        if let state = wifiState, state.epoch == epoch {
+            wifiEpoch &+= 1
+            state.connection.cancel()
+            wifiState = nil
+            print("[TrackpadDiag][Client] persistent_wifi stage=disconnected")
+        }
     }
 }

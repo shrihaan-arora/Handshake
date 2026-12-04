@@ -85,6 +85,7 @@ public final class MacDashboardViewModel: ObservableObject {
     private let sleepEngine = MacSleepEngine()
     private let keyboardInjector = MacKeyboardInjector()
     private let systemControlEngine = MacSystemControlEngine()
+    private let trackpadInjector = MacTrackpadInjector()
 
     private let dbManager: DatabaseManager?
     private let commandLogRepository: CommandLogRepository?
@@ -247,6 +248,7 @@ public final class MacDashboardViewModel: ObservableObject {
             return
         }
 
+        let injector = self.trackpadInjector
         let newServer = HandshakeServer(
             port: 5894,
             serviceType: "_handshake._tcp",
@@ -259,6 +261,24 @@ public final class MacDashboardViewModel: ObservableObject {
 
                 guard let self = self else {
                     return .rejected("Mac host unavailable")
+                }
+
+                if message.command.isUnacknowledgedFastPath {
+                    guard let payload = TrackpadPayload.from(parameters: message.parameters) else {
+                        return .rejected("Malformed trackpad payload")
+                    }
+                    let injectRes = await injector.inject(payload: payload)
+                    switch injectRes {
+                    case .executed, .duplicateIgnored:
+                        return .executed
+                    case .permissionDenied(let reason):
+                        Task { @MainActor in
+                            self.refreshAccessibilityStatus()
+                        }
+                        return .failed(reason)
+                    case .failed(let reason):
+                        return .failed(reason)
+                    }
                 }
 
                 let status = await self.handleIncomingCommand(
@@ -289,13 +309,38 @@ public final class MacDashboardViewModel: ObservableObject {
                     return .rejected("Mac host unavailable")
                 }
 
+                if message.command.isUnacknowledgedFastPath {
+                    guard let payload = TrackpadPayload.from(parameters: message.parameters) else {
+                        return .rejected("Malformed trackpad payload")
+                    }
+                    let injectRes = await injector.inject(payload: payload)
+                    let count = await injector.currentInjectedCount()
+                    if count > 0 && count % 60 == 0 {
+                        let summary = await injector.metrics.summary()
+                        print(String(format: "[TrackpadPerf][MacBLE] injected=%d inject(p50=%.2f p95=%.2f p99=%.2f)ms", count, summary.p50Ms, summary.p95Ms, summary.p99Ms))
+                    }
+                    switch injectRes {
+                    case .executed, .duplicateIgnored:
+                        return .executed
+                    case .permissionDenied(let reason):
+                        Task { @MainActor in
+                            self.refreshAccessibilityStatus()
+                        }
+                        return .failed(reason)
+                    case .failed(let reason):
+                        return .failed(reason)
+                    }
+                }
+
                 let status = await self.handleIncomingCommand(
                     message,
                     from: peer
                 )
 
-                Task { @MainActor in
-                    self.refreshCommandLogs(throttled: message.command == .keyboardInput)
+                if !message.command.isUnacknowledgedFastPath {
+                    Task { @MainActor in
+                        self.refreshCommandLogs(throttled: message.command == .keyboardInput || message.command == .trackpadEvent)
+                    }
                 }
 
                 return status
@@ -303,6 +348,7 @@ public final class MacDashboardViewModel: ObservableObject {
             onDisconnect: { [weak self] in
                 Task {
                     await self?.keyboardInjector.releaseAllKeys()
+                    await self?.trackpadInjector.releaseAllButtons()
                 }
             }
         )
@@ -342,6 +388,7 @@ public final class MacDashboardViewModel: ObservableObject {
 
         Task {
             await keyboardInjector.releaseAllKeys()
+            await trackpadInjector.releaseAllButtons()
         }
 
         if let activeServer = server {
@@ -585,6 +632,37 @@ public final class MacDashboardViewModel: ObservableObject {
                     "[\(timeStr)] \(message.command.displayName) failed: \(reason)",
                     at: 0
                 )
+                return .failed(reason)
+            }
+
+        case .trackpadMove, .trackpadScroll, .trackpadEvent:
+
+            guard let payload = TrackpadPayload.from(parameters: message.parameters) else {
+                print("[TrackpadDiag][MacVM] decode_failed cmd=\(message.command.rawValue) keys=\(message.parameters.keys.sorted())")
+                return .rejected("Malformed trackpad payload")
+            }
+
+            let trackpadResult = await trackpadInjector.inject(payload: payload)
+            print("[TrackpadDiag][MacVM] cmd=\(message.command.rawValue) action=\(payload.action.rawValue) seq=\(payload.sequenceNumber) result=\(trackpadResult)")
+            switch trackpadResult {
+            case .executed, .duplicateIgnored:
+                if !message.command.isUnacknowledgedFastPath {
+                    recentAuditEvents.insert(
+                        "[\(timeStr)] Trackpad \(payload.action.rawValue) from '\(peer.displayName)' (#\(shortId))",
+                        at: 0
+                    )
+                }
+                return .executed
+            case .permissionDenied(let reason):
+                Task { @MainActor in
+                    self.refreshAccessibilityStatus()
+                }
+                recentAuditEvents.insert(
+                    "[\(timeStr)] Trackpad blocked: permission required",
+                    at: 0
+                )
+                return .failed(reason)
+            case .failed(let reason):
                 return .failed(reason)
             }
         }

@@ -18,8 +18,62 @@ public final class DashboardViewModel: ObservableObject {
     @Published public var alertTitle: String = "Handshake"
     @Published public var isExecutingCommand: Bool = false
 
-    // MARK: - Remote Keyboard State
+    // MARK: - Transport Selector State
+    public enum TransportOptionState: Equatable, Sendable {
+        case active
+        case available
+        case unavailable
+        case switching
+    }
+
+    @Published public var transportPreference: TransportPreference = .automatic
+    @Published public var activeTransport: TransportType? = nil
+    @Published public var wifiTransportOptionState: TransportOptionState = .unavailable
+    @Published public var bleTransportOptionState: TransportOptionState = .unavailable
+    @Published public var isSwitchingTransport: Bool = false
+    @Published public var transportSwitchError: String? = nil
+    private var transportProbeTask: Task<Void, Never>? = nil
+
+    // MARK: - Activity & Diagnostics State (Local-Only, Privacy-Safe)
+    public struct DiagnosticActivityEvent: Identifiable, Equatable, Sendable {
+        public enum Category: String, Sendable {
+            case connection = "Connection"
+            case transportSwitch = "Transport"
+            case command = "Command"
+            case error = "Error"
+        }
+
+        public let id: UUID
+        public let timestamp: Date
+        public let category: Category
+        public let summary: String
+
+        public init(id: UUID = UUID(), timestamp: Date = Date(), category: Category, summary: String) {
+            self.id = id
+            self.timestamp = timestamp
+            self.category = category
+            self.summary = summary
+        }
+    }
+
+    @Published public private(set) var diagnosticTimeline: [DiagnosticActivityEvent] = []
+    @Published public private(set) var sessionConnectedAt: Date? = nil
+    @Published public private(set) var lastSuccessfulCommunicationAt: Date? = nil
+    @Published public private(set) var commandSuccessCount: Int = 0
+    @Published public private(set) var commandFailureCount: Int = 0
+    @Published public private(set) var lastDiagnosticError: String? = nil
+
+    // MARK: - Remote Keyboard & Trackpad State
+    public enum RemoteInputMode: String, CaseIterable, Identifiable, Sendable {
+        case keyboard = "Keyboard"
+        case trackpad = "Trackpad"
+        public var id: String { rawValue }
+    }
+
     @Published public var isKeyboardModePresented: Bool = false
+    @Published public var activeRemoteInputMode: RemoteInputMode = .keyboard
+    @Published public var trackpadSensitivity: Double = 1.6
+    @Published public var isTrackpadDragging: Bool = false
     @Published public var keyboardRecentTextPreview: String = ""
     @Published public var keyboardStreamSnapshot = ReliableKeyboardQueue.PresentationSnapshot()
     @Published public var keyboardPendingCharacterCount: Int = 0
@@ -33,6 +87,13 @@ public final class DashboardViewModel: ObservableObject {
     private var keyboardRetryTask: Task<Void, Never>?
     private var keyboardSequenceNumber: UInt64 = 0
     private var keyboardSessionId: String = UUID().uuidString
+    private var trackpadCoalescer = TrackpadMotionCoalescer()
+    private var trackpadFlushTask: Task<Void, Never>?
+    private var trackpadSequenceNumber: UInt64 = 0
+    private var trackpadSessionId: String = UUID().uuidString
+    private var isFlushingTrackpadMotion: Bool = false
+    private var trackpadHeldButtons: Set<TrackpadPayload.MouseButton> = []
+    public let trackpadLatencyMetrics = TrackpadPerfMetrics()
 
     // MARK: - Bluetooth LE First-Time Pairing State
     @Published public var discoveredBLEHosts: [DiscoveredBLEHost] = []
@@ -78,6 +139,12 @@ public final class DashboardViewModel: ObservableObject {
     private var cachedMasterPSKRecordId: UUID?
     private var repeatingControlTask: Task<Void, Never>?
     private var activeRepeatingCommand: CommandType?
+    private var trackpadSessionSetupTask: Task<TransportType?, Never>?
+    private var trackpadGeneratedMoves: Int = 0
+    private var trackpadCoalescedDrains: Int = 0
+    private var trackpadAcceptedByCB: Int = 0
+    private var trackpadBackpressureSkips: Int = 0
+    private var trackpadBackpressurePendingWake: Bool = false
     private let sequenceCounter = SequenceCounter()
     private var client: HandshakeClient?
 
@@ -121,6 +188,7 @@ public final class DashboardViewModel: ObservableObject {
                     zeroCloudEnforced: true,
                     lastAuditedDate: Date()
                 )
+                self.refreshTransportAvailability()
             } else {
                 self.activeTrustRecord = nil
                 self.pairedMac = nil
@@ -211,6 +279,13 @@ public final class DashboardViewModel: ObservableObject {
 
                 switch ack.status {
                 case .accepted:
+                    self.activeTransport = transport
+                    self.syncTransportOptionStates(
+                        wifiAvailable: transport == .localWiFi || self.wifiTransportOptionState != .unavailable,
+                        bleAvailable: transport == .bluetoothLE || self.bleTransportOptionState != .unavailable,
+                        active: transport
+                    )
+                    self.recordCommandOutcome(command: "Sleep Mac", transport: transport, succeeded: true)
                     self.commandStage = .completed(.sleep, "Sleep request accepted (\(transport.rawValue))")
                     self.connectionState = .commandCompleted(.sleep)
                     self.alertTitle = "Sleep Request Accepted"
@@ -221,11 +296,13 @@ public final class DashboardViewModel: ObservableObject {
                     self.alertTitle = "Sleep Status Uncertain"
                     self.alertMessage = "The Mac returned an unexpected status; no physical-sleep claim was made."
                 case .rejected(let reason):
+                    self.recordCommandOutcome(command: "Sleep Mac", transport: transport, succeeded: false, errorMessage: reason)
                     self.commandStage = .failed(.sleep, "Rejected: \(reason)")
                     self.connectionState = .commandFailed(reason: "Mac rejected sleep: \(reason)")
                     self.alertTitle = "Command Rejected"
                     self.alertMessage = "Mac rejected sleep: \(reason)"
                 case .failed(let reason):
+                    self.recordCommandOutcome(command: "Sleep Mac", transport: transport, succeeded: false, errorMessage: reason)
                     self.commandStage = .failed(.sleep, reason)
                     self.connectionState = .commandFailed(reason: "Mac failed to sleep: \(reason)")
                     self.alertTitle = "Sleep Failed"
@@ -280,6 +357,13 @@ public final class DashboardViewModel: ObservableObject {
         }
         keyboardSessionId = UUID().uuidString
         keyboardSequenceNumber = 0
+        trackpadSessionId = UUID().uuidString
+        trackpadSequenceNumber = 0
+        trackpadCoalescer.reset()
+        trackpadFlushTask?.cancel()
+        trackpadFlushTask = nil
+        trackpadHeldButtons.removeAll()
+        isTrackpadDragging = false
         keyboardRetryTask?.cancel()
         keyboardRetryTask = nil
         keyboardQueue.resetAll()
@@ -297,6 +381,9 @@ public final class DashboardViewModel: ObservableObject {
 
     public func handleKeyboardDismissTapped() {
         stopRepeatingSystemControl()
+        trackpadSessionSetupTask?.cancel()
+        trackpadSessionSetupTask = nil
+        handleTrackpadCancelled()
         isKeyboardModePresented = false
         activeKeyboardModifiers.removeAll()
         keyboardRetryTask?.cancel()
@@ -308,6 +395,461 @@ public final class DashboardViewModel: ObservableObject {
         keyboardTransmissionHasError = false
         keyboardTransmissionStatus = "Ready to type"
         dispatchReleaseAllKeysIfConnected(disconnectAfter: true)
+        if let client {
+            client.setBLEWriteReadyHandler(nil)
+            Task {
+                await client.disconnectPersistentWiFiSession()
+            }
+        }
+    }
+
+    // MARK: - Low-Latency Trackpad Controls
+
+    /// Switches between Keyboard and Trackpad modes without disconnecting or reconnecting BLE.
+    public func setRemoteInputMode(_ mode: RemoteInputMode) {
+        print("[TrackpadDiag][iOS] mode_selected mode=\(mode.rawValue) prev=\(activeRemoteInputMode.rawValue) hasMac=\(pairedMac != nil) hasClient=\(client != nil) hasTrust=\(activeTrustRecord != nil)")
+        guard activeRemoteInputMode != mode else { return }
+        if activeRemoteInputMode == .trackpad {
+            handleTrackpadCancelled()
+        }
+        activeRemoteInputMode = mode
+        if mode == .trackpad {
+            guard let mac = pairedMac,
+                  let client = client,
+                  let trustRecord = activeTrustRecord else {
+                print("[TrackpadDiag][iOS] mode_aborted reason=missing_state mac=\(pairedMac != nil) client=\(client != nil) trust=\(activeTrustRecord != nil)")
+                keyboardTransmissionHasError = true
+                keyboardTransmissionStatus = "Trackpad unavailable: Mac not paired/ready"
+                return
+            }
+            client.setBLEWriteReadyHandler { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleTrackpadBLEWriteReady()
+                }
+            }
+            if client.hasActivePersistentBLESession(for: mac) {
+                keyboardTransportState = .connected(.bluetoothLE)
+                keyboardTransmissionHasError = false
+                keyboardTransmissionStatus = "Trackpad (Bluetooth LE)"
+                print("[TrackpadDiag][iOS] mode_switch=trackpad reused=bluetooth_le")
+            } else {
+                keyboardTransmissionHasError = false
+                keyboardTransmissionStatus = "Connecting trackpad…"
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    _ = await self.ensureTrackpadTransportSession(for: mac, client: client, trustRecord: trustRecord)
+                }
+            }
+        }
+    }
+
+    public func handleTrackpadMove(dx: Double, dy: Double) {
+        guard dx.isFinite, dy.isFinite else { return }
+        trackpadGeneratedMoves += 1
+        let scaledX = dx * trackpadSensitivity
+        let scaledY = dy * trackpadSensitivity
+        trackpadCoalescer.accumulateMove(dx: scaledX, dy: scaledY)
+        scheduleTrackpadFlushIfNeeded()
+    }
+
+    public func handleTrackpadScroll(sx: Double, sy: Double) {
+        guard sx.isFinite, sy.isFinite else { return }
+        trackpadGeneratedMoves += 1
+        trackpadCoalescer.accumulateScroll(sx: sx, sy: sy)
+        scheduleTrackpadFlushIfNeeded()
+    }
+
+    private func handleTrackpadBLEWriteReady() {
+        guard isKeyboardModePresented, activeRemoteInputMode == .trackpad else { return }
+        if trackpadBackpressurePendingWake || trackpadCoalescer.hasPendingMove || trackpadCoalescer.hasPendingScroll {
+            trackpadBackpressurePendingWake = false
+            scheduleTrackpadFlushIfNeeded()
+        }
+    }
+
+    public func handleTrackpadTap(button: TrackpadPayload.MouseButton) {
+        flushPendingMotionBeforeButtonEvent()
+        dispatchReliableTrackpadEvent(action: .click, button: button)
+    }
+
+    public func handleTrackpadButtonDown(_ button: TrackpadPayload.MouseButton) {
+        flushPendingMotionBeforeButtonEvent()
+        trackpadHeldButtons.insert(button)
+        isTrackpadDragging = !trackpadHeldButtons.isEmpty
+        dispatchReliableTrackpadEvent(action: .buttonDown, button: button)
+    }
+
+    public func handleTrackpadButtonUp(_ button: TrackpadPayload.MouseButton) {
+        flushPendingMotionBeforeButtonEvent()
+        trackpadHeldButtons.remove(button)
+        isTrackpadDragging = !trackpadHeldButtons.isEmpty
+        dispatchReliableTrackpadEvent(action: .buttonUp, button: button)
+    }
+
+    public func handleTrackpadCancelled() {
+        trackpadFlushTask?.cancel()
+        trackpadFlushTask = nil
+        trackpadCoalescer.reset()
+        if !trackpadHeldButtons.isEmpty {
+            trackpadHeldButtons.removeAll()
+            isTrackpadDragging = false
+            dispatchReliableTrackpadEvent(action: .releaseAllButtons, button: nil)
+        }
+    }
+
+    private func flushPendingMotionBeforeButtonEvent() {
+        guard let mac = pairedMac, let client = client,
+              let move = trackpadCoalescer.drainMove() else { return }
+        trackpadSequenceNumber &+= 1
+        let payload = TrackpadPayload(
+            action: .moveRelative,
+            dx: move.dx,
+            dy: move.dy,
+            sequenceNumber: trackpadSequenceNumber,
+            sessionId: trackpadSessionId,
+            captureTimestampNs: move.captureNs
+        )
+        let params = payload.toParameters()
+        let trustRecord = activeTrustRecord
+        Task {
+            client.setBLEWriteReadyHandler { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleTrackpadBLEWriteReady()
+                }
+            }
+            if client.hasActivePersistentBLESession(for: mac) {
+                _ = await client.sendUnacknowledgedTrackpadMotion(.trackpadMove, to: mac, parameters: params)
+            } else if await client.hasActivePersistentWiFiSession(for: mac),
+                      let trustRecord,
+                      let masterPSK = await self.resolveActiveMasterPSK(forPeerId: trustRecord.id) {
+                _ = try? await client.sendTrackpadOverPersistentWiFi(.trackpadMove, to: mac, parameters: params, masterPSK: masterPSK)
+            }
+        }
+    }
+
+    private func scheduleTrackpadFlushIfNeeded() {
+        guard !isFlushingTrackpadMotion, trackpadFlushTask == nil else { return }
+        trackpadFlushTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isFlushingTrackpadMotion = true
+            defer {
+                self.isFlushingTrackpadMotion = false
+                self.trackpadFlushTask = nil
+                if !self.trackpadBackpressurePendingWake,
+                   (self.trackpadCoalescer.hasPendingMove || self.trackpadCoalescer.hasPendingScroll) {
+                    self.scheduleTrackpadFlushIfNeeded()
+                }
+            }
+
+            while !Task.isCancelled && self.isKeyboardModePresented && self.activeRemoteInputMode == .trackpad {
+                guard let mac = self.pairedMac, let client = self.client, let trustRecord = self.activeTrustRecord else {
+                    break
+                }
+
+                // Non-blocking latest-movement-wins: if BLE write buffer is full, keep
+                // accumulating deltas in trackpadCoalescer and wake on peripheralIsReady.
+                if client.hasActivePersistentBLESession(for: mac) && !client.isBLEFastPathWritable(for: mac) {
+                    self.trackpadBackpressureSkips += 1
+                    self.trackpadBackpressurePendingWake = true
+                    break
+                }
+
+                let tickStartNs = DispatchTime.now().uptimeNanoseconds
+                let move = self.trackpadCoalescer.drainMove()
+                let scroll = self.trackpadCoalescer.drainScroll()
+                if move == nil && scroll == nil {
+                    break
+                }
+                self.trackpadCoalescedDrains += 1
+
+                if let move {
+                    let result = await self.transmitTrackpadMotion(
+                        command: .trackpadMove,
+                        payload: TrackpadPayload(
+                            action: .moveRelative,
+                            dx: move.dx,
+                            dy: move.dy,
+                            sequenceNumber: self.nextTrackpadSeq(),
+                            sessionId: self.trackpadSessionId,
+                            captureTimestampNs: move.captureNs
+                        ),
+                        mac: mac,
+                        client: client,
+                        trustRecord: trustRecord
+                    )
+                    if result == .backpressure {
+                        self.trackpadCoalescer.accumulateMove(dx: move.dx, dy: move.dy, captureNs: move.captureNs)
+                        self.trackpadBackpressureSkips += 1
+                        self.trackpadBackpressurePendingWake = true
+                        break
+                    }
+                }
+
+                if let scroll {
+                    let result = await self.transmitTrackpadMotion(
+                        command: .trackpadScroll,
+                        payload: TrackpadPayload(
+                            action: .scroll,
+                            scrollX: scroll.sx,
+                            scrollY: scroll.sy,
+                            sequenceNumber: self.nextTrackpadSeq(),
+                            sessionId: self.trackpadSessionId,
+                            captureTimestampNs: scroll.captureNs
+                        ),
+                        mac: mac,
+                        client: client,
+                        trustRecord: trustRecord
+                    )
+                    if result == .backpressure {
+                        self.trackpadCoalescer.accumulateScroll(sx: scroll.sx, sy: scroll.sy, captureNs: scroll.captureNs)
+                        self.trackpadBackpressureSkips += 1
+                        self.trackpadBackpressurePendingWake = true
+                        break
+                    }
+                }
+
+                let elapsedNs = DispatchTime.now().uptimeNanoseconds &- tickStartNs
+                let targetFrameNs: UInt64 = 16_000_000
+                if elapsedNs < targetFrameNs {
+                    let remainingNs = targetFrameNs &- elapsedNs
+                    if remainingNs > 1_000_000 {
+                        try? await Task.sleep(nanoseconds: remainingNs)
+                    }
+                }
+            }
+        }
+    }
+
+    private func nextTrackpadSeq() -> UInt64 {
+        trackpadSequenceNumber &+= 1
+        return trackpadSequenceNumber
+    }
+
+    @discardableResult
+    private func transmitTrackpadMotion(
+        command: CommandType,
+        payload: TrackpadPayload,
+        mac: DeviceIdentity,
+        client: HandshakeClient,
+        trustRecord: TrustRecord
+    ) async -> HandshakeClient.TrackpadMotionSendResult {
+        let params = payload.toParameters()
+
+        if client.hasActivePersistentBLESession(for: mac) {
+            let result = await client.sendUnacknowledgedTrackpadMotionWithResult(command, to: mac, parameters: params)
+            if result == .sent {
+                trackpadAcceptedByCB += 1
+                let elapsedNs = DispatchTime.now().uptimeNanoseconds &- payload.captureTimestampNs
+                trackpadLatencyMetrics.record(durationNs: elapsedNs)
+                if trackpadAcceptedByCB % 60 == 0 {
+                    let e2e = trackpadLatencyMetrics.summary()
+                    let bleStats = client.bleTrackpadMetricsSummary()
+                    print(String(format: "[TrackpadPerf][iOS] gen=%d drain=%d cbAcc=%d bpSkip=%d e2e(p50=%.2f p95=%.2f p99=%.2f)ms seal(p50=%.2f p95=%.2f)ms cbWrite(p50=%.2f p95=%.2f)ms",
+                                 trackpadGeneratedMoves, trackpadCoalescedDrains, trackpadAcceptedByCB, trackpadBackpressureSkips,
+                                 e2e.p50Ms, e2e.p95Ms, e2e.p99Ms,
+                                 bleStats.seal.p50Ms, bleStats.seal.p95Ms,
+                                 bleStats.bleWrite.p50Ms, bleStats.bleWrite.p95Ms))
+                }
+                return .sent
+            }
+            if result == .backpressure {
+                return .backpressure
+            }
+        }
+
+        if await client.hasActivePersistentWiFiSession(for: mac) {
+            guard let masterPSK = await resolveActiveMasterPSK(forPeerId: trustRecord.id) else {
+                keyboardTransmissionHasError = true
+                keyboardTransmissionStatus = "Trackpad unavailable: missing pairing key"
+                return .unavailable
+            }
+            do {
+                _ = try await client.sendTrackpadOverPersistentWiFi(
+                    command,
+                    to: mac,
+                    parameters: params,
+                    masterPSK: masterPSK
+                )
+                connectionState = .connected(transport: .localWiFi, peer: mac)
+                keyboardTransportState = .connected(.localWiFi)
+                keyboardTransmissionHasError = false
+                let elapsedNs = DispatchTime.now().uptimeNanoseconds &- payload.captureTimestampNs
+                trackpadLatencyMetrics.record(durationNs: elapsedNs)
+                return .sent
+            } catch {
+                print("[TrackpadDiag][iOS] motion stage=persistent_wifi_error cmd=\(command.rawValue) seq=\(payload.sequenceNumber) error=\(error.localizedDescription)")
+                keyboardTransmissionHasError = true
+                keyboardTransmissionStatus = "Trackpad error: \(error.localizedDescription)"
+                return .unavailable
+            }
+        }
+
+        // Neither persistent transport is established yet: establish BLE once (or persistent Wi-Fi fallback).
+        guard let transport = await ensureTrackpadTransportSession(for: mac, client: client, trustRecord: trustRecord) else {
+            return .unavailable
+        }
+        if transport == .bluetoothLE {
+            let result = await client.sendUnacknowledgedTrackpadMotionWithResult(command, to: mac, parameters: params)
+            if result == .sent {
+                trackpadAcceptedByCB += 1
+                let elapsedNs = DispatchTime.now().uptimeNanoseconds &- payload.captureTimestampNs
+                trackpadLatencyMetrics.record(durationNs: elapsedNs)
+            }
+            return result
+        } else if let masterPSK = await resolveActiveMasterPSK(forPeerId: trustRecord.id) {
+            do {
+                _ = try await client.sendTrackpadOverPersistentWiFi(
+                    command,
+                    to: mac,
+                    parameters: params,
+                    masterPSK: masterPSK
+                )
+                let elapsedNs = DispatchTime.now().uptimeNanoseconds &- payload.captureTimestampNs
+                trackpadLatencyMetrics.record(durationNs: elapsedNs)
+                return .sent
+            } catch {
+                keyboardTransmissionHasError = true
+                keyboardTransmissionStatus = "Trackpad error: \(error.localizedDescription)"
+                return .unavailable
+            }
+        }
+        return .unavailable
+    }
+
+    private func ensureTrackpadTransportSession(
+        for mac: DeviceIdentity,
+        client: HandshakeClient,
+        trustRecord: TrustRecord
+    ) async -> TransportType? {
+        if client.hasActivePersistentBLESession(for: mac) {
+            print("[TrackpadDiag][iOS] session_reused transport=bluetooth_le")
+            return .bluetoothLE
+        }
+        if await client.hasActivePersistentWiFiSession(for: mac) {
+            print("[TrackpadDiag][iOS] session_reused transport=local_wifi")
+            return .localWiFi
+        }
+        if let existingTask = trackpadSessionSetupTask {
+            return await existingTask.value
+        }
+
+        let setupTask = Task<TransportType?, Never> { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return nil }
+            print("[TrackpadDiag][iOS] session_requested target=\(mac.publicKeyHex.prefix(8))")
+            guard let masterPSK = await self.resolveActiveMasterPSK(forPeerId: trustRecord.id) else {
+                print("[TrackpadDiag][iOS] session_aborted reason=missing_master_psk peerRecord=\(trustRecord.id.uuidString.prefix(8))")
+                self.keyboardTransmissionHasError = true
+                self.keyboardTransmissionStatus = "Trackpad unavailable: missing pairing key"
+                return nil
+            }
+            guard !Task.isCancelled else { return nil }
+
+            print("[TrackpadDiag][iOS] ble_attempt_started")
+            if await client.ensurePersistentBLESession(for: mac, masterPSK: masterPSK) {
+                guard !Task.isCancelled, self.isKeyboardModePresented, self.activeRemoteInputMode == .trackpad else {
+                    return nil
+                }
+                self.trackpadCoalescer.reset()
+                self.connectionState = .connected(transport: .bluetoothLE, peer: mac)
+                self.keyboardTransportState = .connected(.bluetoothLE)
+                self.keyboardTransmissionHasError = false
+                self.keyboardTransmissionStatus = "Trackpad (Bluetooth LE)"
+                print("[TrackpadDiag][iOS] session_ready transport=bluetooth_le")
+                return .bluetoothLE
+            }
+            guard !Task.isCancelled else { return nil }
+
+            print("[TrackpadDiag][iOS] wifi_fallback_started")
+            do {
+                try await client.ensurePersistentWiFiSession(for: mac, masterPSK: masterPSK)
+                guard !Task.isCancelled,
+                      self.isKeyboardModePresented,
+                      self.activeRemoteInputMode == .trackpad,
+                      await client.hasActivePersistentWiFiSession(for: mac) else {
+                    await client.disconnectPersistentWiFiSession()
+                    return nil
+                }
+                self.trackpadCoalescer.reset()
+                self.connectionState = .connected(transport: .localWiFi, peer: mac)
+                self.keyboardTransportState = .connected(.localWiFi)
+                self.keyboardTransmissionHasError = false
+                self.keyboardTransmissionStatus = "Trackpad (Local Wi-Fi)"
+                print("[TrackpadDiag][iOS] session_ready transport=local_wifi")
+                return .localWiFi
+            } catch {
+                guard !Task.isCancelled else {
+                    print("[TrackpadDiag][iOS] session_cancelled")
+                    return nil
+                }
+                self.keyboardTransportState = .unavailable("Trackpad unavailable")
+                self.keyboardTransmissionHasError = true
+                self.keyboardTransmissionStatus = "Trackpad unavailable: \(error.localizedDescription)"
+                print("[TrackpadDiag][iOS] session_failed reason=\(error.localizedDescription)")
+                return nil
+            }
+        }
+
+        trackpadSessionSetupTask = setupTask
+        let result = await setupTask.value
+        trackpadSessionSetupTask = nil
+        return result
+    }
+
+    private func dispatchReliableTrackpadEvent(action: TrackpadPayload.Action, button: TrackpadPayload.MouseButton?) {
+        guard let mac = pairedMac, let client = client, let trustRecord = activeTrustRecord else { return }
+        let seq = nextTrackpadSeq()
+        let payload = TrackpadPayload(
+            action: action,
+            button: button,
+            sequenceNumber: seq,
+            sessionId: trackpadSessionId
+        )
+        let params = payload.toParameters()
+        Task { @MainActor in
+            guard let masterPSK = await self.resolveActiveMasterPSK(forPeerId: trustRecord.id) else {
+                print("[TrackpadDiag][iOS] event stage=missing_psk action=\(action.rawValue) seq=\(seq)")
+                self.keyboardTransmissionHasError = true
+                self.keyboardTransmissionStatus = "Trackpad unavailable: missing pairing key"
+                return
+            }
+            guard let transport = await self.ensureTrackpadTransportSession(for: mac, client: client, trustRecord: trustRecord) else {
+                return
+            }
+            do {
+                let ack: CommandAcknowledgment
+                let usedTransport: TransportType
+                if transport == .bluetoothLE {
+                    let res = try await client.executeCommandWithFallback(
+                        .trackpadEvent,
+                        to: mac,
+                        parameters: params,
+                        masterPSK: masterPSK,
+                        wiFiTimeoutSeconds: 1.2,
+                        bleTimeoutSeconds: 4.0,
+                        onStateChange: nil
+                    )
+                    ack = res.acknowledgment
+                    usedTransport = res.transport
+                } else {
+                    ack = try await client.sendTrackpadOverPersistentWiFi(
+                        .trackpadEvent,
+                        to: mac,
+                        parameters: params,
+                        masterPSK: masterPSK
+                    )
+                    usedTransport = .localWiFi
+                }
+                print("[TrackpadDiag][iOS] event stage=sent action=\(action.rawValue) seq=\(seq) transport=\(usedTransport.rawValue) ack=\(ack.status)")
+                self.connectionState = .connected(transport: usedTransport, peer: mac)
+                self.keyboardTransportState = .connected(usedTransport)
+                self.keyboardTransmissionHasError = false
+                self.keyboardTransmissionStatus = "Trackpad (\(usedTransport.rawValue))"
+            } catch {
+                print("[TrackpadDiag][iOS] event stage=error action=\(action.rawValue) seq=\(seq) error=\(error.localizedDescription)")
+                self.keyboardTransmissionHasError = true
+                self.keyboardTransmissionStatus = "Trackpad error: \(error.localizedDescription)"
+            }
+        }
     }
 
     // MARK: - System Volume & Brightness Controls
@@ -369,6 +911,7 @@ public final class DashboardViewModel: ObservableObject {
                 self.connectionState = .connected(transport: transport, peer: mac)
                 switch ack.status {
                 case .executed, .accepted:
+                    self.recordCommandOutcome(command: "Keyboard input", transport: transport, succeeded: true)
                     self.keyboardTransmissionHasError = false
                     self.keyboardTransmissionStatus = "\(command.displayName) (\(transport.rawValue))"
                 case .rejected(let reason):
@@ -641,6 +1184,7 @@ public final class DashboardViewModel: ObservableObject {
 
                 switch ack.status {
                 case .executed, .accepted:
+                    self.recordCommandOutcome(command: "Keyboard input", transport: transport, succeeded: true)
                     self.keyboardTransmissionHasError = false
                     let modPrefix = eventToSend.modifiers.isEmpty ? "" : "\(eventToSend.modifiers.map(\.symbol).joined())+"
                     let label: String
@@ -825,6 +1369,246 @@ public final class DashboardViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Activity & Diagnostics Helpers
+
+    public func bleTransportMetricsSnapshot() -> BLETransportMetricsSnapshot? {
+        client?.bleTransportMetricsSnapshot()
+    }
+
+    private func recordDiagnosticEvent(category: DiagnosticActivityEvent.Category, summary: String) {
+        let entry = DiagnosticActivityEvent(category: category, summary: summary)
+        diagnosticTimeline.insert(entry, at: 0)
+        if diagnosticTimeline.count > 50 {
+            diagnosticTimeline.removeLast(diagnosticTimeline.count - 50)
+        }
+    }
+
+    private func recordCommandOutcome(
+        command: String,
+        transport: TransportType?,
+        succeeded: Bool,
+        errorMessage: String? = nil
+    ) {
+        if succeeded {
+            commandSuccessCount += 1
+            lastSuccessfulCommunicationAt = Date()
+            if sessionConnectedAt == nil {
+                sessionConnectedAt = Date()
+            }
+            recordDiagnosticEvent(
+                category: .command,
+                summary: "\(command) delivered via \(transportLabel(transport))"
+            )
+        } else {
+            commandFailureCount += 1
+            let reason = errorMessage ?? "Command failed"
+            lastDiagnosticError = reason
+            recordDiagnosticEvent(
+                category: .error,
+                summary: "\(command) failed: \(reason)"
+            )
+        }
+    }
+
+    // MARK: - Transport Selection & Availability
+
+    private func syncTransportOptionStates(wifiAvailable: Bool, bleAvailable: Bool, active: TransportType?) {
+        activeTransport = active
+        switch active {
+        case .localWiFi:
+            wifiTransportOptionState = .active
+            bleTransportOptionState = bleAvailable ? .available : .unavailable
+        case .bluetoothLE:
+            wifiTransportOptionState = wifiAvailable ? .available : .unavailable
+            bleTransportOptionState = .active
+        case .hybrid, nil:
+            wifiTransportOptionState = wifiAvailable ? .available : .unavailable
+            bleTransportOptionState = bleAvailable ? .available : .unavailable
+        }
+    }
+
+    private func transportLabel(_ transport: TransportType?) -> String {
+        switch transport {
+        case .localWiFi: return "Wi-Fi"
+        case .bluetoothLE: return "Bluetooth"
+        case .hybrid: return "Hybrid"
+        case nil: return "existing connection"
+        }
+    }
+
+    public func refreshTransportAvailability() {
+        guard let mac = pairedMac, let client = client, let trustRecord = activeTrustRecord else {
+            syncTransportOptionStates(wifiAvailable: false, bleAvailable: false, active: nil)
+            return
+        }
+        guard !isSwitchingTransport else { return }
+        transportProbeTask?.cancel()
+        transportProbeTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            let masterPSK = await self.resolveActiveMasterPSK(forPeerId: trustRecord.id)
+
+            // 1. Probe Wi-Fi (Primary)
+            var wifiReady = await client.hasActivePersistentWiFiSession(for: mac)
+            if !wifiReady {
+                do {
+                    _ = try await client.discoverMac(serviceType: "_handshake._tcp", targetPeer: mac, timeoutSeconds: 1.8)
+                    wifiReady = true
+                } catch {
+                    wifiReady = false
+                }
+            }
+            guard !Task.isCancelled else { return }
+
+            // 2. Check Bluetooth LE (Secondary)
+            var bleReady = client.hasActivePersistentBLESession(for: mac)
+            if !bleReady, !wifiReady, let masterPSK {
+                bleReady = await client.ensurePersistentBLESession(for: mac, masterPSK: masterPSK, timeoutSeconds: 3.5)
+            }
+            guard !Task.isCancelled else { return }
+
+            let resolvedActive: TransportType?
+            switch self.transportPreference {
+            case .automatic:
+                // Mandatory priority: Wi-Fi primary, Bluetooth secondary
+                if wifiReady {
+                    resolvedActive = .localWiFi
+                } else if bleReady {
+                    resolvedActive = .bluetoothLE
+                } else {
+                    resolvedActive = nil
+                }
+            case .localWiFi:
+                resolvedActive = wifiReady ? .localWiFi : nil
+            case .bluetoothLE:
+                // Respect manual Bluetooth selection even if Wi-Fi returns
+                resolvedActive = bleReady ? .bluetoothLE : nil
+            }
+
+            self.syncTransportOptionStates(wifiAvailable: wifiReady, bleAvailable: bleReady, active: resolvedActive)
+            if let resolvedActive {
+                if self.sessionConnectedAt == nil {
+                    self.sessionConnectedAt = Date()
+                }
+                self.connectionState = .connected(transport: resolvedActive, peer: mac)
+                self.recordDiagnosticEvent(
+                    category: .connection,
+                    summary: "Transport ready: \(self.transportLabel(resolvedActive)) (Wi-Fi \(wifiReady ? "up" : "down"), BLE \(bleReady ? "up" : "down"))"
+                )
+            } else {
+                self.sessionConnectedAt = nil
+                if self.connectionState != .disconnected {
+                    self.connectionState = .disconnected
+                }
+                self.recordDiagnosticEvent(category: .connection, summary: "No active transport available")
+            }
+        }
+    }
+
+    public func selectTransport(_ target: TransportType) {
+        guard let mac = pairedMac, let client = client, let trustRecord = activeTrustRecord else {
+            transportSwitchError = "Pair a Mac before selecting a transport."
+            return
+        }
+        guard !isSwitchingTransport, !isExecutingCommand else { return }
+        let targetPref: TransportPreference = (target == .localWiFi) ? .localWiFi : .bluetoothLE
+        if activeTransport == target && transportPreference == targetPref {
+            return
+        }
+
+        let previousTransport = activeTransport
+        let previousState = connectionState
+        let previousPref = client.currentTransportPreference()
+        let previousWifiOpt = wifiTransportOptionState
+        let previousBleOpt = bleTransportOptionState
+
+        isSwitchingTransport = true
+        transportSwitchError = nil
+        if target == .localWiFi {
+            wifiTransportOptionState = .switching
+        } else {
+            bleTransportOptionState = .switching
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isSwitchingTransport = false
+            }
+
+            guard let masterPSK = await self.resolveActiveMasterPSK(forPeerId: trustRecord.id) else {
+                self.wifiTransportOptionState = previousWifiOpt
+                self.bleTransportOptionState = previousBleOpt
+                self.transportSwitchError = "Pairing key missing on iPhone."
+                return
+            }
+
+            // Establish & authenticate target transport BEFORE making it active; never disconnect existing working transport first.
+            if target == .localWiFi {
+                do {
+                    try await client.ensurePersistentWiFiSession(for: mac, masterPSK: masterPSK, timeoutSeconds: 2.5)
+                    self.transportPreference = .localWiFi
+                    client.setTransportPreference(.localWiFi)
+                    let bleAvailable = client.hasActivePersistentBLESession(for: mac) || previousBleOpt == .active || previousBleOpt == .available
+                    self.syncTransportOptionStates(wifiAvailable: true, bleAvailable: bleAvailable, active: .localWiFi)
+                    self.connectionState = .connected(transport: .localWiFi, peer: mac)
+                    self.keyboardTransportState = .connected(.localWiFi)
+                    if self.sessionConnectedAt == nil { self.sessionConnectedAt = Date() }
+                    self.lastSuccessfulCommunicationAt = Date()
+                    self.recordDiagnosticEvent(category: .transportSwitch, summary: "Switched to Wi-Fi (authenticated)")
+                } catch {
+                    // Retain existing working connection on failure
+                    self.transportPreference = previousPref
+                    client.setTransportPreference(previousPref)
+                    self.connectionState = previousState
+                    let retainedLabel = self.transportLabel(previousTransport)
+                    self.syncTransportOptionStates(
+                        wifiAvailable: false,
+                        bleAvailable: previousTransport == .bluetoothLE || previousBleOpt == .available || previousBleOpt == .active,
+                        active: previousTransport
+                    )
+                    let msg = "Could not switch to Wi-Fi (\(error.localizedDescription)). Retained \(retainedLabel)."
+                    self.transportSwitchError = msg
+                    self.lastDiagnosticError = msg
+                    self.recordDiagnosticEvent(category: .error, summary: msg)
+                }
+            } else {
+                let authenticated = await client.ensurePersistentBLESession(for: mac, masterPSK: masterPSK, timeoutSeconds: 4.0)
+                if authenticated {
+                    self.transportPreference = .bluetoothLE
+                    client.setTransportPreference(.bluetoothLE)
+                    let wifiAvailable = (await client.hasActivePersistentWiFiSession(for: mac)) || previousWifiOpt == .active || previousWifiOpt == .available
+                    self.syncTransportOptionStates(wifiAvailable: wifiAvailable, bleAvailable: true, active: .bluetoothLE)
+                    self.connectionState = .connected(transport: .bluetoothLE, peer: mac)
+                    self.keyboardTransportState = .connected(.bluetoothLE)
+                    if self.sessionConnectedAt == nil { self.sessionConnectedAt = Date() }
+                    self.lastSuccessfulCommunicationAt = Date()
+                    self.recordDiagnosticEvent(category: .transportSwitch, summary: "Switched to Bluetooth (authenticated)")
+                } else {
+                    self.transportPreference = previousPref
+                    client.setTransportPreference(previousPref)
+                    self.connectionState = previousState
+                    let retainedLabel = self.transportLabel(previousTransport)
+                    self.syncTransportOptionStates(
+                        wifiAvailable: previousTransport == .localWiFi || previousWifiOpt == .available || previousWifiOpt == .active,
+                        bleAvailable: false,
+                        active: previousTransport
+                    )
+                    let msg = "Could not switch to Bluetooth LE. Retained \(retainedLabel)."
+                    self.transportSwitchError = msg
+                    self.lastDiagnosticError = msg
+                    self.recordDiagnosticEvent(category: .error, summary: msg)
+                }
+            }
+        }
+    }
+
+    public func resetTransportPreferenceToAutomatic() {
+        transportPreference = .automatic
+        transportSwitchError = nil
+        client?.setTransportPreference(.automatic)
+        refreshTransportAvailability()
+    }
+
     // MARK: - Disconnect & Reconnect Lifecycle
 
     public func handleDisconnectTapped() {
@@ -832,14 +1616,27 @@ public final class DashboardViewModel: ObservableObject {
         guard connectionState != .disconnected && connectionState != .disconnecting else { return }
 
         stopRepeatingSystemControl()
+        transportProbeTask?.cancel()
+        transportProbeTask = nil
+        transportPreference = .automatic
+        transportSwitchError = nil
+        client?.setTransportPreference(.automatic)
         connectionState = .disconnecting
         client?.disconnectBLE()
+        if let client {
+            Task {
+                await client.disconnectPersistentWiFiSession()
+            }
+        }
 
         Task {
             // Simulated brief grace to flush any pending network buffers and release ephemeral session keys
             try? await Task.sleep(nanoseconds: 250_000_000)
             await MainActor.run {
+                self.sessionConnectedAt = nil
+                self.syncTransportOptionStates(wifiAvailable: false, bleAvailable: false, active: nil)
                 self.connectionState = .disconnected
+                self.recordDiagnosticEvent(category: .connection, summary: "Session disconnected by user")
                 self.alertTitle = "Disconnected"
                 self.alertMessage = "Session terminated. Pairing records remain preserved for quick reconnection."
             }
@@ -847,49 +1644,52 @@ public final class DashboardViewModel: ObservableObject {
     }
 
     public func handleReconnectTapped() {
-        guard let mac = pairedMac, let client = client, let identity = clientIdentity else { return }
+        guard let mac = pairedMac, let client = client, let trustRecord = activeTrustRecord else { return }
         guard !isExecutingCommand else { return }
 
         stopRepeatingSystemControl()
+        transportSwitchError = nil
         connectionState = .reconnecting
-        client.disconnectBLE()
 
         Task {
-            // 1. Probe local Wi-Fi first
-            do {
-                _ = try await client.discoverMac(
-                    serviceType: "_handshake._tcp",
-                    targetPeer: mac,
-                    timeoutSeconds: 2.5
-                )
-                await MainActor.run {
-                    self.connectionState = .connected(transport: .localWiFi, peer: mac)
+            let masterPSK = await self.resolveActiveMasterPSK(forPeerId: trustRecord.id)
+            // Respect manual preference if still in session; otherwise Wi-Fi primary then BLE secondary
+            if self.transportPreference != .bluetoothLE {
+                do {
+                    if let masterPSK {
+                        try await client.ensurePersistentWiFiSession(for: mac, masterPSK: masterPSK, timeoutSeconds: 2.5)
+                    } else {
+                        _ = try await client.discoverMac(serviceType: "_handshake._tcp", targetPeer: mac, timeoutSeconds: 2.5)
+                    }
+                    let bleAvailable = client.hasActivePersistentBLESession(for: mac)
+                    await MainActor.run {
+                        self.syncTransportOptionStates(wifiAvailable: true, bleAvailable: bleAvailable, active: .localWiFi)
+                        self.connectionState = .connected(transport: .localWiFi, peer: mac)
+                    }
+                    return
+                } catch {
+                    if self.transportPreference == .localWiFi {
+                        await MainActor.run {
+                            self.syncTransportOptionStates(wifiAvailable: false, bleAvailable: false, active: nil)
+                            self.connectionState = .connectionFailed(reason: "Mac companion not found on local Wi-Fi.")
+                        }
+                        return
+                    }
                 }
-                return
-            } catch {
-                // Wi-Fi unreachable, attempt BLE discovery
             }
 
-            // 2. Probe Bluetooth LE
+            // Secondary / Manual Bluetooth LE
             await MainActor.run {
                 self.connectionState = .connecting(transport: .bluetoothLE)
             }
-
-            let bleClient = BLECentralClient(clientIdentity: identity, sequenceCounter: sequenceCounter)
-            defer {
-                bleClient.disconnect()
-            }
-
-            do {
-                _ = try await bleClient.discoverAndConnect(
-                    targetPeerPublicKeyHex: mac.publicKeyHex,
-                    timeoutSeconds: 4.0
-                )
+            if let masterPSK, await client.ensurePersistentBLESession(for: mac, masterPSK: masterPSK, timeoutSeconds: 4.0) {
                 await MainActor.run {
+                    self.syncTransportOptionStates(wifiAvailable: false, bleAvailable: true, active: .bluetoothLE)
                     self.connectionState = .connected(transport: .bluetoothLE, peer: mac)
                 }
-            } catch {
+            } else {
                 await MainActor.run {
+                    self.syncTransportOptionStates(wifiAvailable: false, bleAvailable: false, active: nil)
                     self.connectionState = .connectionFailed(reason: "Mac companion not found on local Wi-Fi or Bluetooth LE.")
                 }
             }
