@@ -4,12 +4,18 @@
 
 # Handshake
 
-**Native, zero-cloud local control for MacBook from iPhone over authenticated Wi-Fi and Bluetooth Low Energy.**
+**Your iPhone. Your Mac. One secure local connection.**
+
+Native, zero-cloud local control for MacBook from iPhone over authenticated Wi-Fi and Bluetooth Low Energy.
 
 [![Swift](https://img.shields.io/badge/Swift-5.9-F05138?logo=swift&logoColor=white)](https://swift.org)
 [![Platforms](https://img.shields.io/badge/Platforms-iOS%2017%2B%20%7C%20macOS%2014%2B-007AFF?logo=apple&logoColor=white)](https://developer.apple.com)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20Third--Party-34C759)](#privacy-and-local-first-design)
 [![Tests](https://img.shields.io/badge/HandshakeCore%20Tests-291%20Passing-34C759)](#running-tests)
+
+<br />
+
+<img src="Documentation/Images/iphone-dashboard.png" alt="Handshake iPhone Local Control Dashboard" width="300" />
 
 </div>
 
@@ -18,7 +24,7 @@
 ## Table of Contents
 
 1. [Overview](#overview)
-2. [Screenshots](#screenshots)
+2. [Product Showcase](#product-showcase)
 3. [Key Features](#key-features)
 4. [How Handshake Works](#how-handshake-works)
 5. [Transport Architecture](#transport-architecture)
@@ -45,17 +51,46 @@ Built natively in Swift and SwiftUI using Apple platform frameworks (`CryptoKit`
 
 ---
 
-## Screenshots
+## Product Showcase
+
+### iPhone Local Control Dashboard
+
+The primary iPhone interface (`iPhoneDashboardView`) provides one-tap access to Bluetooth and QR pairing, Remote Keyboard, Sleep Mac, and top-right **Activity & Diagnostics** (ECG) and **Security Audit** (Shield) sheets.
 
 <div align="center">
 
-| iPhone Dashboard (Unpaired / Local Control) |
+| iPhone Local Control Dashboard |
 | :---: |
 | <img src="Documentation/Images/iphone-dashboard.png" alt="Handshake iPhone Dashboard showing Local Control, Activity and Security Audit buttons, Bluetooth and QR pairing options, Remote Keyboard, and Sleep Mac actions" width="320" /> |
 
 </div>
 
-> *Captured from `Handshake-iOS` running in the iOS Simulator (`iPhone 17 Pro`). Paired dashboard, transport selector, Activity & Diagnostics, Remote Keyboard, and macOS companion views require a live paired session or physical hardware and are omitted rather than fabricated.*
+### macOS Companion Dashboard
+
+`Handshake-macOS` (`MacDashboardView`) runs locally on your MacBook to advertise over Bonjour (`_handshake._tcp`) and CoreBluetooth GATT, display live connection status, generate pairing QR codes / SAS codes, manage trusted devices in `TrustStore`, and show Accessibility permission state.
+
+### Remote Keyboard
+
+`KeyboardModeView` turns your iPhone into a reliable, ordered macOS keyboard powered by `ReliableKeyboardQueue`, supporting modifier keys (`Cmd`, `Ctrl`, `Opt`, `Shift`, `fn`), navigation keys (`Esc`, `Tab`, `Return`, arrows), and a live Focused Input Stream (`Delivered` / `Sending` / `Queued`).
+
+### Remote Trackpad (Experimental)
+
+> [!NOTE]
+> **Experimental:** Remote Trackpad mode is currently experimental. While a 39-byte authenticated binary BLE fast path (`TrackpadBinaryFrame`) and touch surface with left/right click and drag controls exist in the codebase, physical iPhone-to-MacBook cursor responsiveness has not yet met production expectations.
+
+### Secure Device Pairing
+
+Supports both **Pair via Bluetooth** (zero-camera nearby Mac discovery) and **Pair via Camera** (time-bounded QR invitation scanning), protected by ephemeral ECDH key exchange, 6-digit Short Authentication String (SAS) confirmation, and Keychain-pinned P-256 identities.
+
+### Wi-Fi and Bluetooth Transport Selection
+
+In a paired session, the main dashboard exposes an explicit **Wi-Fi / Bluetooth** transport selector alongside **Automatic** mode. Switching authenticates the target transport *before* activating it, keeping the existing session alive if switching fails, without silent fallback when a transport is manually locked.
+
+### Activity & Diagnostics
+
+Tapping the top-right ECG button opens `ConnectionDiagnosticsView` for local-only, privacy-safe inspection of active transport, session uptime, command delivery counts, CoreBluetooth metrics, and recent session timeline events.
+
+> *Note: Only the iPhone Local Control dashboard (`iphone-dashboard.png`) is embedded above because `Handshake-macOS` window capture and paired-session / Simulator UI automation require Screen Recording permission and physical pairing hardware not available in the headless build environment.*
 
 ---
 
