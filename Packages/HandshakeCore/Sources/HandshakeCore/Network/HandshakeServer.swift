@@ -81,6 +81,8 @@ public actor HandshakeServer {
     private var running: Bool = false
     private var activePairingSession: HostPairingSession? = nil
     private var pairingApprovalHandler: PairingApprovalHandler? = nil
+    private var activeConnections: [UUID: NWConnection] = [:]
+    private let maxConcurrentConnections: Int = 32
 
 #if os(macOS)
     public init(
@@ -211,6 +213,10 @@ public actor HandshakeServer {
         guard running else { return }
         listener?.cancel()
         listener = nil
+        for conn in activeConnections.values {
+            conn.cancel()
+        }
+        activeConnections.removeAll()
         running = false
         activePairingSession = nil
         pairingApprovalHandler = nil
@@ -218,6 +224,18 @@ public actor HandshakeServer {
         recentSessionIds.removeAll()
         recentCommandIds.removeAll()
         initialCounterAssigned = false
+    }
+
+    private func registerConnection(_ connection: NWConnection, id: UUID) -> Bool {
+        guard activeConnections.count < maxConcurrentConnections else {
+            return false
+        }
+        activeConnections[id] = connection
+        return true
+    }
+
+    private func unregisterConnection(id: UUID) {
+        activeConnections.removeValue(forKey: id)
     }
 
     private func validateAndRecordSessionId(_ id: UUID) -> Bool {
@@ -279,7 +297,12 @@ public actor HandshakeServer {
             print("[\(ts)][HandshakePairing][Server] Inbound connection path: status=\(path.status), interfaces=[\(ifaces)], isExpensive=\(path.isExpensive)")
         }
 
-        let connectionId = UUID().uuidString
+        let connectionUuid = UUID()
+        let connectionId = connectionUuid.uuidString
+        guard registerConnection(connection, id: connectionUuid) else {
+            connection.cancel()
+            return
+        }
         let queue = DispatchQueue(label: "com.handshake.server.connection.\(connectionId)", qos: .userInitiated)
         connection.start(queue: queue)
 
@@ -302,15 +325,17 @@ public actor HandshakeServer {
                         result: "closed"
                     ))
                 }
+                self.unregisterConnection(id: connectionUuid)
                 connection.cancel()
             }
 
             while true {
                 do {
-                    // 1. Read framed envelope or session handshake packet
+                    // 1. Read framed envelope or session handshake packet (bounded timeout pre-auth)
                     let rawData: Data
                     do {
-                        rawData = try await NetworkFraming.receive(from: connection)
+                        let readTimeout: TimeInterval? = (activeSession == nil) ? 30.0 : nil
+                        rawData = try await NetworkFraming.receive(from: connection, timeoutSeconds: readTimeout)
                     } catch NetworkFraming.FramingError.connectionClosed {
                         print("[\(ISO8601DateFormatter().string(from: Date()))][HandshakePairing][Server] Client closed connection.")
                         break // Clean disconnect from client
@@ -320,12 +345,6 @@ public actor HandshakeServer {
                     if let pairingRequest = try? JSONDecoder().decode(PairingRequest.self, from: rawData) {
                         let ts = ISO8601DateFormatter().string(from: Date())
                         print("[\(ts)][HandshakePairing][Server][\(pairingRequest.invitationId)] PAIRING REQUEST RECEIVED from \(pairingRequest.clientIdentity.displayName) (UUID: \(pairingRequest.clientIdentity.id))")
-                        _ = try? self.pairingEventRepository?.insert(PairingEventRecord(
-                            peerDeviceId: pairingRequest.clientIdentity.id.uuidString,
-                            peerDeviceName: pairingRequest.clientIdentity.displayName,
-                            eventType: "pairing_requested",
-                            result: "received"
-                        ))
 
                         guard let hostSession = self.activePairingSession else {
                             print("[\(ts)][HandshakePairing][Server][\(pairingRequest.invitationId)] REJECTING: No active pairing session on Mac!")
@@ -337,17 +356,13 @@ public actor HandshakeServer {
                                 reason: "No active pairing session on Mac. Open pairing screen on Mac.",
                                 over: connection
                             )
-                            _ = try? self.pairingEventRepository?.insert(PairingEventRecord(
-                                peerDeviceId: pairingRequest.clientIdentity.id.uuidString,
-                                peerDeviceName: pairingRequest.clientIdentity.displayName,
-                                eventType: "pairing_rejected",
-                                result: "failed"
-                            ))
                             break
                         }
 
+                        var requestValidated = false
                         do {
                             let (response, derivedSAS) = try await hostSession.processRequest(pairingRequest)
+                            requestValidated = true
                             _ = try? self.pairingEventRepository?.insert(PairingEventRecord(
                                 peerDeviceId: pairingRequest.clientIdentity.id.uuidString,
                                 peerDeviceName: pairingRequest.clientIdentity.displayName,
@@ -437,14 +452,18 @@ public actor HandshakeServer {
                             if let compData = try? JSONEncoder().encode(failedComp) {
                                 try? await NetworkFraming.send(data: compData, over: connection)
                             }
-                            self.activePairingSession = nil
-                            self.pairingApprovalHandler = nil
-                            _ = try? self.pairingEventRepository?.insert(PairingEventRecord(
-                                peerDeviceId: pairingRequest.clientIdentity.id.uuidString,
-                                peerDeviceName: pairingRequest.clientIdentity.displayName,
-                                eventType: "pairing_failed",
-                                result: error.localizedDescription
-                            ))
+                            // Only tear down the active pairing session if this request had already
+                            // passed invitation validation; unauthenticated/invalid requests must not DoS pairing.
+                            if requestValidated {
+                                self.activePairingSession = nil
+                                self.pairingApprovalHandler = nil
+                                _ = try? self.pairingEventRepository?.insert(PairingEventRecord(
+                                    peerDeviceId: pairingRequest.clientIdentity.id.uuidString,
+                                    peerDeviceName: pairingRequest.clientIdentity.displayName,
+                                    eventType: "pairing_failed",
+                                    result: error.localizedDescription
+                                ))
+                            }
                             break
                         }
                     }
@@ -475,20 +494,7 @@ public actor HandshakeServer {
                             break
                         }
 
-                        // 1b. Validate anti-replay on sessionId
-                        guard self.validateAndRecordSessionId(sessionInit.id) else {
-                            try await sendRejection(
-                                commandId: sessionInit.id,
-                                peerDeviceId: sessionInit.clientIdentity.id.uuidString,
-                                peerDeviceName: sessionInit.clientIdentity.displayName,
-                                commandType: "SESSION_INIT",
-                                reason: "Session initiation failed: replayed session identifier.",
-                                over: connection
-                            )
-                            break
-                        }
-
-                        // 1c. Validate client identity in TrustStore
+                        // 1b. Validate client identity in TrustStore before touching replay cache
                         guard let trustRecord = await trustStore.getRecord(publicKeyHex: sessionInit.clientIdentity.publicKeyHex) else {
                             try await sendRejection(
                                 commandId: sessionInit.id,
@@ -513,7 +519,7 @@ public actor HandshakeServer {
                             break
                         }
 
-                        // 1d. Verify client digital signature over sessionInit
+                        // 1c. Verify client digital signature over sessionInit
                         guard let clientSigData = Data(hexString: sessionInit.signatureHex),
                               CryptoIdentity.verify(
                                 signatureRaw: clientSigData,
@@ -531,7 +537,7 @@ public actor HandshakeServer {
                             break
                         }
 
-                        // 1e. Verify required master PSK is retrievable before issuing SessionResponse
+                        // 1d. Verify required master PSK is retrievable before recording sessionId or issuing SessionResponse
                         guard let masterPSK = await trustStore.retrievePreSharedKey(forPeerId: trustRecord.id) else {
                             print("[SecureDiag][MacServer] connId=\(connectionId.prefix(8)) Rejecting sessionId=\(sessionInit.id.uuidString.prefix(8)) peerRecordId=\(trustRecord.id.uuidString.prefix(8)) hasMasterPSK=false transport=local_wifi")
                             try await sendRejection(
@@ -540,6 +546,21 @@ public actor HandshakeServer {
                                 peerDeviceName: trustRecord.peer.displayName,
                                 commandType: "SESSION_INIT",
                                 reason: "Authentication failed: Missing or invalid pre-shared key on Mac. Allow Keychain access or re-pair.",
+                                logToCommandDB: true,
+                                over: connection
+                            )
+                            break
+                        }
+
+                        // 1e. Validate & record anti-replay sessionId ONLY after full authentication
+                        guard self.validateAndRecordSessionId(sessionInit.id) else {
+                            try await sendRejection(
+                                commandId: sessionInit.id,
+                                peerDeviceId: trustRecord.peer.id.uuidString,
+                                peerDeviceName: trustRecord.peer.displayName,
+                                commandType: "SESSION_INIT",
+                                reason: "Session initiation failed: replayed session identifier.",
+                                logToCommandDB: true,
                                 over: connection
                             )
                             break
@@ -716,11 +737,13 @@ public actor HandshakeServer {
 
                     // 4. Verify command type is authorized in trust record
                     let isAuthorized = trustRecord.authorizedCapabilities.contains(message.command) ||
-                        ((message.command == .keyboardInput || message.command.isSystemMediaControl) &&
+                        ((message.command == .keyboardInput || message.command.isSystemMediaControl || message.command.isTrackpadControl) &&
                          (trustRecord.authorizedCapabilities.contains(.sleep) ||
                           trustRecord.authorizedCapabilities.contains(.keyboardInput)))
                     if message.command == .keyboardInput {
                         print("[KeyboardDiag][MacServer] Stage 7-8 received keyboard_input id=\(message.id.uuidString.prefix(8)) authorized=\(isAuthorized) paramKeys=\(message.parameters.keys.sorted())")
+                    } else if message.command.isTrackpadControl {
+                        print("[TrackpadDiag][MacServer] received cmd=\(message.command.rawValue) seq=\(message.parameters["tp_seq"] ?? "nil") action=\(message.parameters["tp_a"] ?? "nil") authorized=\(isAuthorized) transport=local_wifi")
                     }
                     guard isAuthorized else {
                         try await sendRejection(
@@ -737,23 +760,26 @@ public actor HandshakeServer {
                     // 5. Update last seen timestamp & record command receipt
                     try? await trustStore.updateLastSeen(id: trustRecord.id, persistInterval: 30.0)
 
-                    let receivedAt = DatabaseManager.iso8601String()
-                    _ = try? commandLogRepository?.insert(CommandLogRecord(
-                        requestId: message.id.uuidString,
-                        peerDeviceId: trustRecord.peer.id.uuidString,
-                        peerDeviceName: trustRecord.peer.displayName,
-                        commandType: message.command.rawValue,
-                        receivedAt: receivedAt,
-                        status: "received",
-                        protocolVersion: "1.0"
-                    ))
+                    let shouldLogToDB = !message.command.isUnacknowledgedFastPath
+                    if shouldLogToDB {
+                        let receivedAt = DatabaseManager.iso8601String()
+                        _ = try? commandLogRepository?.insert(CommandLogRecord(
+                            requestId: message.id.uuidString,
+                            peerDeviceId: trustRecord.peer.id.uuidString,
+                            peerDeviceName: trustRecord.peer.displayName,
+                            commandType: message.command.rawValue,
+                            receivedAt: receivedAt,
+                            status: "received",
+                            protocolVersion: "1.0"
+                        ))
 
-                    // Mark execution started in audit log
-                    let startedAt = DatabaseManager.iso8601String()
-                    try? commandLogRepository?.markExecutionStarted(
-                        requestId: message.id.uuidString,
-                        startedAt: startedAt
-                    )
+                        // Mark execution started in audit log
+                        let startedAt = DatabaseManager.iso8601String()
+                        try? commandLogRepository?.markExecutionStarted(
+                            requestId: message.id.uuidString,
+                            startedAt: startedAt
+                        )
+                    }
 
                     // 6. Execute authorized command on host Mac
                     let status = await executionHandler(message, trustRecord.peer)
@@ -802,13 +828,15 @@ public actor HandshakeServer {
                         errorMsg = nil
                     }
 
-                    try? commandLogRepository?.updateCompletion(
-                        requestId: message.id.uuidString,
-                        status: statusStr,
-                        completedAt: completedAt,
-                        resultCode: resultCode,
-                        errorMessage: errorMsg
-                    )
+                    if shouldLogToDB {
+                        try? commandLogRepository?.updateCompletion(
+                            requestId: message.id.uuidString,
+                            status: statusStr,
+                            completedAt: completedAt,
+                            resultCode: resultCode,
+                            errorMessage: errorMsg
+                        )
+                    }
 
                     // 7. Send signed acknowledgment
                     let ack = try makeAcknowledgment(commandId: message.id, status: status)
@@ -915,17 +943,20 @@ public actor HandshakeServer {
         peerDeviceName: String? = nil,
         commandType: String = "unknown",
         reason: String,
+        logToCommandDB: Bool = false,
         over connection: NWConnection
     ) async throws {
-        _ = try? commandLogRepository?.insert(CommandLogRecord(
-            requestId: commandId.uuidString,
-            peerDeviceId: peerDeviceId,
-            peerDeviceName: peerDeviceName,
-            commandType: commandType,
-            status: "rejected",
-            resultCode: "REJECTED",
-            errorMessage: reason
-        ))
+        if logToCommandDB {
+            _ = try? commandLogRepository?.insert(CommandLogRecord(
+                requestId: commandId.uuidString,
+                peerDeviceId: peerDeviceId,
+                peerDeviceName: peerDeviceName,
+                commandType: commandType,
+                status: "rejected",
+                resultCode: "REJECTED",
+                errorMessage: reason
+            ))
+        }
         let ack = try makeAcknowledgment(commandId: commandId, status: .rejected(reason))
         let ackData = try JSONEncoder().encode(ack)
         try await NetworkFraming.send(data: ackData, over: connection)

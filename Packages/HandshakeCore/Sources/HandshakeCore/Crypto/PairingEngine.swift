@@ -74,6 +74,7 @@ public actor HostPairingSession {
     private var transcript: Data?
     private var sharedSecret: SharedSecret?
     private var derivedSAS: String?
+    private var hasActiveRequest: Bool = false
 
     public init(
         hostIdentity: CryptoIdentity,
@@ -103,10 +104,11 @@ public actor HostPairingSession {
     /// Processes an incoming `PairingRequest` from an iPhone scanning the QR code.
     /// Returns the `PairingResponse` to transmit over the wire and the independently derived SAS code.
     public func processRequest(_ request: PairingRequest) throws -> (response: PairingResponse, derivedSAS: String) {
-        // 1. Validate invitation freshness & consumption
+        // 1. Validate invitation freshness, consumption, and single active request
         guard !isConsumed else { throw PairingError.invitationReused }
         guard !invitation.isExpired() else { throw PairingError.invitationExpired }
         guard request.invitationId == invitation.id else { throw PairingError.invitationMismatch }
+        guard !hasActiveRequest else { throw PairingError.handshakeFailed("Pairing request already in progress") }
 
         // 2. Compute mutual ECDH shared secret
         let sharedSecret = try hostEphemeral.computeSharedSecret(
@@ -137,6 +139,7 @@ public actor HostPairingSession {
         let hostSignature = try hostIdentity.sign(data: offerData)
 
         // Save session state
+        self.hasActiveRequest = true
         self.clientIdentity = request.clientIdentity
         self.transcript = transcript
         self.sharedSecret = sharedSecret
@@ -241,6 +244,7 @@ public actor ClientPairingSession {
     private var transcript: Data?
     private var sharedSecret: SharedSecret?
     private var derivedSAS: String?
+    private var hasActiveRequest: Bool = false
     private var hostEphemeralHex: String?
 
     public init(

@@ -37,9 +37,17 @@ public final class KeychainManager: KeychainStoring, Sendable {
     }
 
     private let service: String
+    public let useDataProtectionKeychain: Bool
 
-    public init(service: String = "com.handshake.security") {
+    public init(service: String = "com.handshake.security", useDataProtectionKeychain: Bool = false) {
         self.service = service
+        self.useDataProtectionKeychain = useDataProtectionKeychain
+    }
+
+    private func applyDataProtectionFlag(to query: inout [String: Any]) {
+        if useDataProtectionKeychain {
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
     }
 
     // MARK: - Generic Password / Data Storage
@@ -48,11 +56,12 @@ public final class KeychainManager: KeychainStoring, Sendable {
     /// Attempts SecItemUpdate first and only calls SecItemAdd when the item does not exist,
     /// avoiding destructive delete-then-add data loss on failure.
     public func save(data: Data, forAccount account: String) throws {
-        let searchQuery: [String: Any] = [
+        var searchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
+        applyDataProtectionFlag(to: &searchQuery)
         let attributesToUpdate: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -78,13 +87,14 @@ public final class KeychainManager: KeychainStoring, Sendable {
 
     /// Retrieves raw data from the Keychain for the specified account key.
     public func retrieve(forAccount account: String) throws -> Data {
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
+        applyDataProtectionFlag(to: &query)
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
@@ -104,11 +114,12 @@ public final class KeychainManager: KeychainStoring, Sendable {
 
     /// Deletes the item for the specified account key from the Keychain.
     public func delete(account: String) throws {
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
+        applyDataProtectionFlag(to: &query)
 
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
@@ -124,5 +135,50 @@ public final class KeychainManager: KeychainStoring, Sendable {
         } catch {
             return false
         }
+    }
+}
+
+/// Idempotent, verify-before-delete Keychain migration helper.
+/// Never deletes the source credential until the destination item is written and
+/// verified byte-for-byte, and never logs secret material.
+public enum KeychainMigration {
+    public enum MigrationResult: Equatable, Sendable {
+        case migrated
+        case alreadyMigrated
+        case nothingToMigrate
+    }
+
+    public enum MigrationError: Error, Equatable {
+        case verificationMismatch
+    }
+
+    @discardableResult
+    public static func migrateAccount(
+        account: String,
+        from source: any KeychainStoring,
+        to destination: any KeychainStoring,
+        deleteSourceOnSuccess: Bool = false
+    ) throws -> MigrationResult {
+        if let existingDest = try? destination.retrieve(forAccount: account), !existingDest.isEmpty {
+            return .alreadyMigrated
+        }
+
+        let sourceData: Data
+        do {
+            sourceData = try source.retrieve(forAccount: account)
+        } catch KeychainManager.KeychainError.itemNotFound {
+            return .nothingToMigrate
+        }
+
+        try destination.save(data: sourceData, forAccount: account)
+        let verifiedData = try destination.retrieve(forAccount: account)
+        guard verifiedData == sourceData else {
+            throw MigrationError.verificationMismatch
+        }
+
+        if deleteSourceOnSuccess {
+            try? source.delete(account: account)
+        }
+        return .migrated
     }
 }

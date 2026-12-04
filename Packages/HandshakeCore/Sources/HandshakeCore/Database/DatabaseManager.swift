@@ -60,8 +60,8 @@ public final class DatabaseManager: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        // If a file-based database, secure the directory structure first
-        if path != ":memory:" && !path.hasPrefix("file::memory:") {
+        // If a file-based database, secure the directory structure and reject symlinks first
+        if isFileBackedDatabase() {
             let fileURL = URL(fileURLWithPath: path)
             let dirURL = fileURL.deletingLastPathComponent()
 
@@ -70,7 +70,12 @@ public final class DatabaseManager: @unchecked Sendable {
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700] // rwx------
             )
+            try rejectSymlink(atPath: dirURL.path)
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dirURL.path)
+
+            for candidate in [path, "\(path)-wal", "\(path)-shm"] {
+                try rejectSymlink(atPath: candidate)
+            }
         }
 
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
@@ -91,9 +96,40 @@ public final class DatabaseManager: @unchecked Sendable {
         // Run migrations
         try DatabaseMigrationManager.migrate(db: openDb)
 
-        // If file exists, ensure permissions on the database file are restricted to user only (0600)
-        if path != ":memory:" && FileManager.default.fileExists(atPath: path) {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        // Enforce 0700 parent dir and 0600 on main db + WAL/SHM sidecar files
+        enforceRestrictivePermissions()
+    }
+
+    private func isFileBackedDatabase() -> Bool {
+        path != ":memory:" && !path.hasPrefix("file::memory:")
+    }
+
+    private func rejectSymlink(atPath itemPath: String) throws {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: itemPath),
+              let fileType = attrs[.type] as? FileAttributeType else {
+            return
+        }
+        if fileType == .typeSymbolicLink {
+            throw DatabaseError.openFailed("Refusing to operate on symbolic link at database path.")
+        }
+    }
+
+    /// Restricts the parent directory to 0700 and the SQLite database plus any
+    /// WAL/SHM sidecar files to 0600 (owner read/write only), skipping symlinks.
+    public func enforceRestrictivePermissions() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isFileBackedDatabase() else { return }
+
+        let dirPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        if (try? rejectSymlink(atPath: dirPath)) != nil {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dirPath)
+        }
+
+        for filePath in [path, "\(path)-wal", "\(path)-shm"] {
+            guard FileManager.default.fileExists(atPath: filePath) else { continue }
+            guard (try? rejectSymlink(atPath: filePath)) != nil else { continue }
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: filePath)
         }
     }
 
@@ -120,6 +156,7 @@ public final class DatabaseManager: @unchecked Sendable {
     public func close() {
         lock.lock()
         defer { lock.unlock() }
+        enforceRestrictivePermissions()
         if let handle = db {
             sqlite3_close_v2(handle)
             self.db = nil

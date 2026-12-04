@@ -20,6 +20,23 @@ public struct BLETransportMetricsSnapshot: Sendable, Equatable {
     public let lastSuccessToFirstFailureMs: Double?
 }
 
+/// Thread-safe, privacy-safe diagnostics for macOS binary trackpad frame reception and injection.
+public struct BinaryTrackpadRxDiagnosticsSnapshot: Sendable, Equatable {
+    public let binaryFramesReceived: Int
+    public let decodedFrames: Int
+    public let missingOrExpiredSessionRejections: Int
+    public let authenticationFailures: Int
+    public let replayAndSessionTagRejections: Int
+    public let malformedFrameRejections: Int
+    public let trustStoreAndCapabilityRejections: Int
+    public let dispatchedToInjector: Int
+    public let injectorPermissionDenied: Int
+    public let cgEventPostAttempts: Int
+    public let cgEventPostFailures: Int
+    public let lastRejectionReason: String?
+    public let receiveToInjectLatency: TrackpadPerfMetrics.PercentileSummary
+}
+
 /// Shared BLE constants for the Handshake peer protocol.
 public enum BLEConstants {
     public static let serviceUUIDString = "A67D5894-0409-411B-8233-000000000001"
@@ -45,6 +62,7 @@ public enum BLETransportError: Error, LocalizedError, Equatable {
     case invalidAcknowledgment
     case disconnected
     case timeout
+    case backpressure
 
     public var errorDescription: String? {
         switch self {
@@ -70,6 +88,8 @@ public enum BLETransportError: Error, LocalizedError, Equatable {
             return "Bluetooth peripheral disconnected unexpectedly."
         case .timeout:
             return "Bluetooth operation timed out."
+        case .backpressure:
+            return "Bluetooth write buffer busy; coalescing motion."
         }
     }
 }
@@ -118,7 +138,42 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
     private var isMacApproved: Bool? = nil
     private let onDisconnect: (@Sendable () -> Void)?
     private var isProcessingInboundFrame: Bool = false
-    private var pendingInboundFrames: [(Data, CBCentral)] = []
+    private var pendingInboundFrames: [(Data, CBCentral, UInt64)] = []
+
+    // Privacy-safe binary trackpad receive diagnostics
+    private var rxBinaryFramesCount: Int = 0
+    private var rxDecodedFramesCount: Int = 0
+    private var rxMissingOrExpiredSessionCount: Int = 0
+    private var rxAuthFailureCount: Int = 0
+    private var rxReplayOrSessionTagRejectCount: Int = 0
+    private var rxMalformedFrameRejectCount: Int = 0
+    private var rxTrustOrCapabilityRejectCount: Int = 0
+    private var rxDispatchedToInjectorCount: Int = 0
+    private var rxInjectorPermissionDeniedCount: Int = 0
+    private var rxCGEventPostAttemptsCount: Int = 0
+    private var rxCGEventPostFailuresCount: Int = 0
+    private var rxLastRejectionReason: String? = nil
+    private let rxReceiveToInjectMetrics = TrackpadPerfMetrics()
+
+    public func binaryTrackpadRxDiagnosticsSnapshot() -> BinaryTrackpadRxDiagnosticsSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return BinaryTrackpadRxDiagnosticsSnapshot(
+            binaryFramesReceived: rxBinaryFramesCount,
+            decodedFrames: rxDecodedFramesCount,
+            missingOrExpiredSessionRejections: rxMissingOrExpiredSessionCount,
+            authenticationFailures: rxAuthFailureCount,
+            replayAndSessionTagRejections: rxReplayOrSessionTagRejectCount,
+            malformedFrameRejections: rxMalformedFrameRejectCount,
+            trustStoreAndCapabilityRejections: rxTrustOrCapabilityRejectCount,
+            dispatchedToInjector: rxDispatchedToInjectorCount,
+            injectorPermissionDenied: rxInjectorPermissionDeniedCount,
+            cgEventPostAttempts: rxCGEventPostAttemptsCount,
+            cgEventPostFailures: rxCGEventPostFailuresCount,
+            lastRejectionReason: rxLastRejectionReason,
+            receiveToInjectLatency: rxReceiveToInjectMetrics.summary()
+        )
+    }
 
     public init(
         hostIdentity: CryptoIdentity,
@@ -427,7 +482,6 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                         reassemblyLastChunkAt = nil
                         lock.unlock()
                         let central = request.central
-                        print("[BLEPeripheralHost] Inbound BLE frame reassembled successfully: \(completeFrame.count) bytes")
                         enqueueInboundFrame(completeFrame, from: central)
                     }
                 } catch {
@@ -446,8 +500,9 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
     // MARK: - Inbound Frame Dispatcher
 
     private func enqueueInboundFrame(_ rawData: Data, from central: CBCentral) {
+        let rxTimestampNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
-        pendingInboundFrames.append((rawData, central))
+        pendingInboundFrames.append((rawData, central, rxTimestampNs))
         guard !isProcessingInboundFrame else {
             lock.unlock()
             return
@@ -464,15 +519,15 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                     self.lock.unlock()
                     break
                 }
-                let (nextFrame, nextCentral) = self.pendingInboundFrames.removeFirst()
+                let (nextFrame, nextCentral, nextRxNs) = self.pendingInboundFrames.removeFirst()
                 self.lock.unlock()
-                await self.handleCompleteInboundFrame(nextFrame, from: nextCentral)
+                await self.handleCompleteInboundFrame(nextFrame, from: nextCentral, rxTimestampNs: nextRxNs)
             }
         }
     }
 
-    private func handleCompleteInboundFrame(_ rawData: Data, from central: CBCentral) async {
-        await processInboundFrame(rawData, fromCentralId: central.identifier) { [weak self] responseData in
+    private func handleCompleteInboundFrame(_ rawData: Data, from central: CBCentral, rxTimestampNs: UInt64) async {
+        await processInboundFrame(rawData, fromCentralId: central.identifier, rxTimestampNs: rxTimestampNs) { [weak self] responseData in
             guard let self else { return }
             try await self.sendFramedResponse(responseData, to: central)
         }
@@ -481,8 +536,15 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
     func processInboundFrame(
         _ rawData: Data,
         fromCentralId centralId: UUID,
+        rxTimestampNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
         respond: @escaping @Sendable (Data) async throws -> Void
     ) async {
+        // 0. Compact Binary Trackpad Fast Path (39 bytes, magic byte 0x48 'H')
+        if rawData.first == TrackpadBinaryFrame.magicByte {
+            await handleBinaryTrackpadFrame(rawData, rxTimestampNs: rxTimestampNs)
+            return
+        }
+
         // 1. SessionInitiation Handshake
         if let sessionInit = try? JSONDecoder().decode(SessionInitiation.self, from: rawData) {
             await handleSessionInitiation(sessionInit, centralId: centralId, respond: respond)
@@ -643,7 +705,6 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
         respond: @escaping @Sendable (Data) async throws -> Void
     ) async {
         guard HandshakeTime.isTimestampValid(sessionInit.timestampMilliseconds) else { return }
-        guard validateAndRecordSessionId(sessionInit.id) else { return }
 
         guard let trustRecord = await trustStore.getRecord(publicKeyHex: sessionInit.clientIdentity.publicKeyHex),
               !trustRecord.isRevoked,
@@ -675,6 +736,7 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                 print("[SecureDiag][BLEHost] Rejecting sessionId=\(sessionInit.id.uuidString.prefix(8)): missing masterPSK for peerRecordId=\(trustRecord.id.uuidString.prefix(8))")
                 return // SEC-02 fail closed; persisted records intentionally omit PSKs.
             }
+            guard validateAndRecordSessionId(sessionInit.id) else { return }
             print("[SecureDiag][BLEHost] sessionId=\(sessionInit.id.uuidString.prefix(8)) peerRecordId=\(trustRecord.id.uuidString.prefix(8)) hasMasterPSK=true transport=bluetooth_le")
 
             let placeholder = SessionResponse(
@@ -723,6 +785,194 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
             ))
         } catch {
             // Fail closed on handshake errors
+        }
+    }
+
+    private func recordBinaryRxOutcome(
+        receivedIncrement: Bool = false,
+        decodedIncrement: Bool = false,
+        missingSessionIncrement: Bool = false,
+        authFailureIncrement: Bool = false,
+        replayOrSessionTagIncrement: Bool = false,
+        malformedIncrement: Bool = false,
+        trustOrCapIncrement: Bool = false,
+        dispatchedIncrement: Bool = false,
+        permDeniedIncrement: Bool = false,
+        cgPostAttemptIncrement: Bool = false,
+        cgPostFailureIncrement: Bool = false,
+        rejectionReason: String? = nil,
+        rxToInjectNs: UInt64? = nil,
+        forceLog: Bool = false
+    ) {
+        lock.lock()
+        if receivedIncrement { rxBinaryFramesCount += 1 }
+        if decodedIncrement { rxDecodedFramesCount += 1 }
+        if missingSessionIncrement { rxMissingOrExpiredSessionCount += 1 }
+        if authFailureIncrement { rxAuthFailureCount += 1 }
+        if replayOrSessionTagIncrement { rxReplayOrSessionTagRejectCount += 1 }
+        if malformedIncrement { rxMalformedFrameRejectCount += 1 }
+        if trustOrCapIncrement { rxTrustOrCapabilityRejectCount += 1 }
+        if dispatchedIncrement { rxDispatchedToInjectorCount += 1 }
+        if permDeniedIncrement { rxInjectorPermissionDeniedCount += 1 }
+        if cgPostAttemptIncrement { rxCGEventPostAttemptsCount += 1 }
+        if cgPostFailureIncrement { rxCGEventPostFailuresCount += 1 }
+        if let rejectionReason { rxLastRejectionReason = rejectionReason }
+        let snap = BinaryTrackpadRxDiagnosticsSnapshot(
+            binaryFramesReceived: rxBinaryFramesCount,
+            decodedFrames: rxDecodedFramesCount,
+            missingOrExpiredSessionRejections: rxMissingOrExpiredSessionCount,
+            authenticationFailures: rxAuthFailureCount,
+            replayAndSessionTagRejections: rxReplayOrSessionTagRejectCount,
+            malformedFrameRejections: rxMalformedFrameRejectCount,
+            trustStoreAndCapabilityRejections: rxTrustOrCapabilityRejectCount,
+            dispatchedToInjector: rxDispatchedToInjectorCount,
+            injectorPermissionDenied: rxInjectorPermissionDeniedCount,
+            cgEventPostAttempts: rxCGEventPostAttemptsCount,
+            cgEventPostFailures: rxCGEventPostFailuresCount,
+            lastRejectionReason: rxLastRejectionReason,
+            receiveToInjectLatency: rxReceiveToInjectMetrics.summary()
+        )
+        lock.unlock()
+
+        if let rxToInjectNs {
+            rxReceiveToInjectMetrics.record(durationNs: rxToInjectNs)
+        }
+
+        let shouldLog = forceLog || (snap.binaryFramesReceived == 1) || (snap.binaryFramesReceived > 0 && snap.binaryFramesReceived % 30 == 0)
+        if shouldLog {
+            let lat = rxReceiveToInjectMetrics.summary()
+            print(String(
+                format: "[TrackpadPerf][MacRx] rx=%d dec=%d sessRej=%d authFail=%d replayRej=%d malformRej=%d trustRej=%d disp=%d permDen=%d cgAttempt=%d cgFail=%d rxToInj(n=%d p50=%.2f p95=%.2f p99=%.2f)ms lastErr=%@",
+                snap.binaryFramesReceived,
+                snap.decodedFrames,
+                snap.missingOrExpiredSessionRejections,
+                snap.authenticationFailures,
+                snap.replayAndSessionTagRejections,
+                snap.malformedFrameRejections,
+                snap.trustStoreAndCapabilityRejections,
+                snap.dispatchedToInjector,
+                snap.injectorPermissionDenied,
+                snap.cgEventPostAttempts,
+                snap.cgEventPostFailures,
+                lat.count, lat.p50Ms, lat.p95Ms, lat.p99Ms,
+                snap.lastRejectionReason ?? "none"
+            ))
+        }
+    }
+
+    private func handleBinaryTrackpadFrame(_ rawData: Data, rxTimestampNs: UInt64) async {
+        recordBinaryRxOutcome(receivedIncrement: true)
+        guard let session = getSession(), !session.isExpired() else {
+            recordBinaryRxOutcome(missingSessionIncrement: true, rejectionReason: "missing_or_expired_session", forceLog: true)
+            return
+        }
+        do {
+            let decoded = try await TrackpadBinaryFrame.open(
+                rawData,
+                sessionId: session.sessionId,
+                sessionKey: session.clientToHostKey,
+                nonceSalt: session.clientToHostNonceSalt,
+                sequenceCounter: session.incomingSequenceCounter
+            )
+            recordBinaryRxOutcome(decodedIncrement: true)
+
+            guard let trustRecord = await trustStore.getRecord(publicKeyHex: session.peer.publicKeyHex),
+                  !trustRecord.isRevoked,
+                  trustRecord.isActive else {
+                setSession(nil)
+                recordBinaryRxOutcome(trustOrCapIncrement: true, rejectionReason: "trust_revoked_or_inactive", forceLog: true)
+                return
+            }
+
+            let commandType = decoded.frameType.commandType
+            let isAuthorized = trustRecord.authorizedCapabilities.contains(commandType) ||
+                trustRecord.authorizedCapabilities.contains(.sleep) ||
+                trustRecord.authorizedCapabilities.contains(.keyboardInput)
+            guard isAuthorized else {
+                recordBinaryRxOutcome(trustOrCapIncrement: true, rejectionReason: "capability_unauthorized", forceLog: true)
+                return
+            }
+
+            try? await trustStore.updateLastSeen(id: trustRecord.id, persistInterval: 30.0)
+
+            let payload: TrackpadPayload
+            switch decoded.frameType {
+            case .moveRelative:
+                payload = TrackpadPayload(
+                    action: .moveRelative,
+                    dx: decoded.dx,
+                    dy: decoded.dy,
+                    sequenceNumber: UInt64(decoded.trackpadSequence),
+                    sessionId: session.sessionId.uuidString,
+                    captureTimestampNs: rxTimestampNs
+                )
+            case .scroll:
+                payload = TrackpadPayload(
+                    action: .scroll,
+                    scrollX: decoded.dx,
+                    scrollY: decoded.dy,
+                    sequenceNumber: UInt64(decoded.trackpadSequence),
+                    sessionId: session.sessionId.uuidString,
+                    captureTimestampNs: rxTimestampNs
+                )
+            }
+            let message = CommandMessage(
+                command: commandType,
+                timestamp: Date(),
+                validityWindowSeconds: 5.0,
+                parameters: payload.toParameters()
+            )
+            let execStatus = await executionHandler(message, trustRecord.peer)
+            let rxToInjectNs = DispatchTime.now().uptimeNanoseconds &- rxTimestampNs
+
+            switch execStatus {
+            case .executed, .accepted, .authenticated, .authorized, .sleepRequestIssued, .physicalSleepObserved, .received:
+                recordBinaryRxOutcome(
+                    dispatchedIncrement: true,
+                    cgPostAttemptIncrement: true,
+                    rxToInjectNs: rxToInjectNs
+                )
+            case .failed(let reason):
+                if reason.lowercased().contains("accessibility") || reason.lowercased().contains("permission") {
+                    recordBinaryRxOutcome(
+                        dispatchedIncrement: true,
+                        permDeniedIncrement: true,
+                        rejectionReason: "injector_permission_denied",
+                        rxToInjectNs: rxToInjectNs,
+                        forceLog: true
+                    )
+                } else {
+                    recordBinaryRxOutcome(
+                        dispatchedIncrement: true,
+                        cgPostAttemptIncrement: true,
+                        cgPostFailureIncrement: true,
+                        rejectionReason: "cg_event_failed",
+                        rxToInjectNs: rxToInjectNs,
+                        forceLog: true
+                    )
+                }
+            case .rejected(let reason):
+                recordBinaryRxOutcome(
+                    dispatchedIncrement: true,
+                    cgPostFailureIncrement: true,
+                    rejectionReason: "injector_rejected_\(reason.prefix(24))",
+                    rxToInjectNs: rxToInjectNs,
+                    forceLog: true
+                )
+            }
+        } catch let frameErr as TrackpadBinaryFrame.FrameError {
+            switch frameErr {
+            case .authenticationFailed:
+                recordBinaryRxOutcome(authFailureIncrement: true, rejectionReason: "auth_failed", forceLog: true)
+            case .replayDetected:
+                recordBinaryRxOutcome(replayOrSessionTagIncrement: true, rejectionReason: "replay_detected", forceLog: true)
+            case .sessionMismatch:
+                recordBinaryRxOutcome(replayOrSessionTagIncrement: true, rejectionReason: "session_mismatch", forceLog: true)
+            case .invalidLength, .invalidMagic, .unsupportedVersion, .invalidFrameType, .nonFiniteValue, .sequenceOverflow:
+                recordBinaryRxOutcome(malformedIncrement: true, rejectionReason: "malformed_frame", forceLog: true)
+            }
+        } catch {
+            recordBinaryRxOutcome(malformedIncrement: true, rejectionReason: "unexpected_decode_error", forceLog: true)
         }
     }
 
@@ -790,7 +1040,7 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
             // TrustStore's in-memory revocation check above enforces immediate revocation
             // without incurring per-keystroke Keychain IPC. Non-keyboard commands always
             // re-verify Keychain PSK presence directly.
-            if message.command != .keyboardInput,
+            if message.command != .keyboardInput && !message.command.isTrackpadControl,
                await trustStore.retrievePreSharedKey(forPeerId: trustRecord.id) == nil {
                 setSession(nil)
                 let placeholder = CommandAcknowledgment(
@@ -813,7 +1063,7 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
             }
 
             let isAuthorized = trustRecord.authorizedCapabilities.contains(message.command) ||
-                ((message.command == .keyboardInput || message.command.isSystemMediaControl) &&
+                ((message.command == .keyboardInput || message.command.isSystemMediaControl || message.command.isTrackpadControl) &&
                  (trustRecord.authorizedCapabilities.contains(.sleep) ||
                   trustRecord.authorizedCapabilities.contains(.keyboardInput)))
             guard isAuthorized else {
@@ -837,8 +1087,16 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
             }
 
             try? await trustStore.updateLastSeen(id: trustRecord.id, persistInterval: 30.0)
-            let status = await executionHandler(message, trustRecord.peer)
+            if message.command.isTrackpadControl && !message.command.isUnacknowledgedFastPath {
+                print("[TrackpadDiag][MacBLE] received cmd=\(message.command.rawValue) seq=\(message.parameters["tp_seq"] ?? "nil") action=\(message.parameters["tp_a"] ?? "nil") fastPath=false")
+            }
+            _ = await executionHandler(message, trustRecord.peer)
 
+            if message.command.isUnacknowledgedFastPath {
+                return
+            }
+
+            let status: CommandAcknowledgment.ExecutionStatus = message.command == .sleep ? .accepted : .executed
             let placeholder = CommandAcknowledgment(commandId: message.id, status: status, hostIdentity: hostIdentity.identity)
             let sig = try hostIdentity.sign(data: placeholder.signablePayload)
             let ack = CommandAcknowledgment(
@@ -1011,6 +1269,27 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
     private var commandWaiters: [CheckedContinuation<Void, Never>] = []
     private var pendingReceivedFrames: [Data] = []
     private var pendingReceiveError: Error? = nil
+    private var withoutResponseReadyContinuation: CheckedContinuation<Void, Error>? = nil
+    private var isUnacknowledgedWriteInFlight: Bool = false
+    private var writeWithoutResponseReadyHandler: (@Sendable () -> Void)? = nil
+
+    public let trackpadSealMetrics = TrackpadPerfMetrics()
+    public let trackpadBLEWriteMetrics = TrackpadPerfMetrics()
+
+    public var isReadyForUnacknowledgedWrite: Bool {
+        lock.lock()
+        let peripheral = connectedPeripheral
+        let inFlight = isUnacknowledgedWriteInFlight
+        lock.unlock()
+        guard let peripheral, !inFlight else { return false }
+        return peripheral.canSendWriteWithoutResponse
+    }
+
+    public func setWriteWithoutResponseReadyHandler(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        writeWithoutResponseReadyHandler = handler
+        lock.unlock()
+    }
 
     // Privacy-safe aggregated metrics (no text, keys, or secrets)
     private var metricTotalCommands: Int = 0
@@ -1132,6 +1411,20 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
         return c
     }
 
+    private func setWithoutResponseReadyContinuation(_ cont: CheckedContinuation<Void, Error>?) {
+        lock.lock()
+        defer { lock.unlock() }
+        withoutResponseReadyContinuation = cont
+    }
+
+    private func takeWithoutResponseReadyContinuation() -> CheckedContinuation<Void, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        let c = withoutResponseReadyContinuation
+        withoutResponseReadyContinuation = nil
+        return c
+    }
+
     private func setFrameContinuation(_ cont: CheckedContinuation<Data, Error>?) {
         lock.lock()
         defer { lock.unlock() }
@@ -1194,7 +1487,7 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
         return true
     }
 
-    private func getActiveSession(forHostPublicKeyHex hostKeyHex: String) -> EstablishedSession? {
+    func getActiveSession(forHostPublicKeyHex hostKeyHex: String) -> EstablishedSession? {
         let targetKey = normalizedKey(hostKeyHex)
         lock.lock()
         defer { lock.unlock() }
@@ -1409,11 +1702,13 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
 
         let cm = ensureCentralManager()
         try await waitForPoweredOn(timeoutSeconds: 2.5)
+        print("[TrackpadDiag][BLE] central_powered_on")
         lock.lock()
         metricReconnectCount += 1
         lock.unlock()
 
         // 1. Scan for peripheral
+        print("[TrackpadDiag][BLE] scan_started")
         let peripheral = try await withCheckedThrowingContinuation { continuation in
             setScanContinuation(continuation)
             cm.scanForPeripherals(withServices: [BLEConstants.serviceUUID], options: nil)
@@ -1426,6 +1721,7 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
                 }
             }
         }
+        print("[TrackpadDiag][BLE] scan_found_peripheral")
 
         // 2. Connect to discovered peripheral
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -1444,9 +1740,11 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
                 }
             }
         }
+        print("[TrackpadDiag][BLE] peripheral_connected")
 
         // 3. Discover characteristics & subscribe to notifications
         try await discoverCharacteristicsAndSubscribe(on: peripheral, timeoutSeconds: timeoutSeconds)
+        print("[TrackpadDiag][BLE] gatt_subscribed")
 
         return peripheral
     }
@@ -1521,6 +1819,117 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
                 }
             }
         }
+    }
+
+    /// Sends a frame over GATT Write Without Response, non-blocking at frame start:
+    /// if CoreBluetooth's write buffer is full or another unacknowledged write is in flight,
+    /// immediately throws `BLETransportError.backpressure` so the caller coalesces motion
+    /// instead of stalling 150ms. Mid-frame chunks wait on `peripheralIsReady`.
+    public func sendUnacknowledgedFrame(_ frame: Data) async throws {
+        let (peripheral, char) = try acquireUnacknowledgedWriteSlot()
+        defer { releaseUnacknowledgedWriteSlot() }
+
+        let runtimeMaxWrite = peripheral.maximumWriteValueLength(for: .withoutResponse)
+        let maxWrite = max(20, min(runtimeMaxWrite, 512))
+        let chunks = try BLEPacketFraming.chunk(frame: frame, maxChunkSize: maxWrite)
+        let writeStartNs = DispatchTime.now().uptimeNanoseconds
+
+        if frame.first == TrackpadBinaryFrame.magicByte, trackpadBLEWriteMetrics.summary().count == 0 {
+            print("[TrackpadPerf][BLE] binaryFrameBytes=\(frame.count) framedBytes=\(chunks.reduce(0) { $0 + $1.count }) runtimeMaxWrite=\(runtimeMaxWrite) chunksPerMove=\(chunks.count)")
+        }
+
+        for (index, chunk) in chunks.enumerated() {
+            if index > 0 && !peripheral.canSendWriteWithoutResponse {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    setWithoutResponseReadyContinuation(continuation)
+                    if peripheral.canSendWriteWithoutResponse,
+                       let cont = takeWithoutResponseReadyContinuation() {
+                        cont.resume()
+                        return
+                    }
+                    queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        if let cont = self?.takeWithoutResponseReadyContinuation() {
+                            cont.resume(throwing: BLETransportError.backpressure)
+                        }
+                    }
+                }
+            }
+            peripheral.writeValue(chunk, for: char, type: .withoutResponse)
+        }
+        trackpadBLEWriteMetrics.record(durationNs: DispatchTime.now().uptimeNanoseconds &- writeStartNs)
+    }
+
+    private func acquireUnacknowledgedWriteSlot() throws -> (CBPeripheral, CBCharacteristic) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let peripheral = connectedPeripheral, let char = commandChar else {
+            throw BLETransportError.characteristicNotFound
+        }
+        guard !isUnacknowledgedWriteInFlight, peripheral.canSendWriteWithoutResponse else {
+            throw BLETransportError.backpressure
+        }
+        isUnacknowledgedWriteInFlight = true
+        return (peripheral, char)
+    }
+
+    private func releaseUnacknowledgedWriteSlot() {
+        lock.lock()
+        isUnacknowledgedWriteInFlight = false
+        lock.unlock()
+    }
+
+    /// Seals and dispatches an unacknowledged trackpad motion/scroll command over an
+    /// already-authenticated BLE session without acquiring the blocking ACK slot.
+    public func sendUnacknowledgedTrackpadCommand(
+        _ commandType: CommandType,
+        trustedHost: DeviceIdentity,
+        parameters: [String: String]
+    ) async throws {
+        guard commandType.isUnacknowledgedFastPath else {
+            throw BLETransportError.transferFailed("Command \(commandType.rawValue) requires acknowledged delivery")
+        }
+        guard let session = getActiveSession(forHostPublicKeyHex: trustedHost.publicKeyHex),
+              !session.isExpired() else {
+            throw BLETransportError.disconnected
+        }
+        guard isReadyForUnacknowledgedWrite else {
+            throw BLETransportError.backpressure
+        }
+
+        guard let payload = TrackpadPayload.from(parameters: parameters) else {
+            throw BLETransportError.transferFailed("Invalid trackpad payload parameters")
+        }
+
+        let frameType: TrackpadBinaryFrame.FrameType
+        let deltaX: Double
+        let deltaY: Double
+        switch commandType {
+        case .trackpadMove:
+            frameType = .moveRelative
+            deltaX = payload.dx
+            deltaY = payload.dy
+        case .trackpadScroll:
+            frameType = .scroll
+            deltaX = payload.scrollX
+            deltaY = payload.scrollY
+        default:
+            throw BLETransportError.transferFailed("Command \(commandType.rawValue) requires acknowledged delivery")
+        }
+
+        let sealStartNs = DispatchTime.now().uptimeNanoseconds
+        let seq = await sequenceCounter.nextOutgoing()
+        let binaryFrame = try TrackpadBinaryFrame.seal(
+            frameType: frameType,
+            dx: deltaX,
+            dy: deltaY,
+            sequenceNumber: seq,
+            trackpadSequence: UInt32(truncatingIfNeeded: payload.sequenceNumber),
+            sessionId: session.sessionId,
+            sessionKey: session.clientToHostKey,
+            nonceSalt: session.clientToHostNonceSalt
+        )
+        trackpadSealMetrics.record(durationNs: DispatchTime.now().uptimeNanoseconds &- sealStartNs)
+        try await sendUnacknowledgedFrame(binaryFrame)
     }
 
     private func setOrConsumeFrameContinuation(_ cont: CheckedContinuation<Data, Error>) -> Result<Data, Error>? {
@@ -1885,6 +2294,7 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
         let charCont = takeCharDiscoveryContinuation()
         let notifyCont = takeNotifyContinuation()
         let writeCont = takeWriteContinuation()
+        let woCont = takeWithoutResponseReadyContinuation()
         let frameCont = takeFrameContinuation()
 
         lock.lock()
@@ -1908,6 +2318,7 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
         charCont?.resume(throwing: BLETransportError.disconnected)
         notifyCont?.resume(throwing: BLETransportError.disconnected)
         writeCont?.resume(throwing: BLETransportError.disconnected)
+        woCont?.resume(throwing: BLETransportError.disconnected)
         frameCont?.resume(throwing: BLETransportError.disconnected)
     }
 
@@ -1945,6 +2356,7 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
         let charCont = takeCharDiscoveryContinuation()
         let notifyCont = takeNotifyContinuation()
         let writeCont = takeWriteContinuation()
+        let woCont = takeWithoutResponseReadyContinuation()
         let frameCont = takeFrameContinuation()
         lock.lock()
         connectedPeripheral = nil
@@ -1959,6 +2371,7 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
         charCont?.resume(throwing: BLETransportError.disconnected)
         notifyCont?.resume(throwing: BLETransportError.disconnected)
         writeCont?.resume(throwing: BLETransportError.disconnected)
+        woCont?.resume(throwing: BLETransportError.disconnected)
         frameCont?.resume(throwing: BLETransportError.disconnected)
     }
 
@@ -2026,6 +2439,14 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
         } else {
             takeWriteContinuation()?.resume()
         }
+    }
+
+    public func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        takeWithoutResponseReadyContinuation()?.resume()
+        lock.lock()
+        let handler = writeWithoutResponseReadyHandler
+        lock.unlock()
+        handler?()
     }
 
     public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {

@@ -228,7 +228,7 @@ public struct PairingInvitation: Codable, Sendable, Identifiable, Equatable {
             throw PairingInvitationError.missingRequiredField("nonce")
         }
 
-        guard let expString = queryMap["exp"], let expEpoch = Double(expString), expEpoch > 0 else {
+        guard let expString = queryMap["exp"], let expEpoch = Double(expString), expEpoch.isFinite, expEpoch > 0 else {
             throw PairingInvitationError.missingRequiredField("exp")
         }
 
