@@ -314,11 +314,6 @@ public final class MacDashboardViewModel: ObservableObject {
                         return .rejected("Malformed trackpad payload")
                     }
                     let injectRes = await injector.inject(payload: payload)
-                    let count = await injector.currentInjectedCount()
-                    if count > 0 && count % 60 == 0 {
-                        let summary = await injector.metrics.summary()
-                        print(String(format: "[TrackpadPerf][MacBLE] injected=%d inject(p50=%.2f p95=%.2f p99=%.2f)ms", count, summary.p50Ms, summary.p95Ms, summary.p99Ms))
-                    }
                     switch injectRes {
                     case .executed, .duplicateIgnored:
                         return .executed

@@ -13,6 +13,18 @@ public struct TrackpadPayload: Codable, Sendable, Equatable {
         case buttonUp = "bu"
         case click = "c"
         case releaseAllButtons = "ra"
+        case missionControl = "mc"
+        case spaceLeft = "sl"
+        case spaceRight = "sr"
+
+        public var isSystemGesture: Bool {
+            switch self {
+            case .missionControl, .spaceLeft, .spaceRight:
+                return true
+            case .moveRelative, .scroll, .buttonDown, .buttonUp, .click, .releaseAllButtons:
+                return false
+            }
+        }
     }
 
     public enum MouseButton: String, Codable, Sendable, CaseIterable, Hashable {
@@ -78,7 +90,7 @@ public struct TrackpadPayload: Codable, Sendable, Equatable {
             if let button {
                 params["tp_b"] = button.rawValue
             }
-        case .releaseAllButtons:
+        case .releaseAllButtons, .missionControl, .spaceLeft, .spaceRight:
             break
         }
         return params
@@ -126,7 +138,7 @@ public struct TrackpadPayload: Codable, Sendable, Equatable {
                 return nil
             }
             button = parsedB
-        case .releaseAllButtons:
+        case .releaseAllButtons, .missionControl, .spaceLeft, .spaceRight:
             break
         }
 
@@ -152,6 +164,7 @@ public struct TrackpadMotionCoalescer: Sendable {
     public private(set) var pendingScrollX: Double = 0
     public private(set) var pendingScrollY: Double = 0
     public private(set) var lastTouchCaptureNs: UInt64 = 0
+    public private(set) var coalescedSampleCount: Int = 0
 
     public init() {}
 
@@ -165,6 +178,9 @@ public struct TrackpadMotionCoalescer: Sendable {
 
     public mutating func accumulateMove(dx: Double, dy: Double, captureNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         guard dx.isFinite, dy.isFinite else { return }
+        if hasPendingMove {
+            coalescedSampleCount &+= 1
+        }
         pendingDX = TrackpadPayload.clamp(pendingDX + dx, limit: TrackpadPayload.maxMoveDelta)
         pendingDY = TrackpadPayload.clamp(pendingDY + dy, limit: TrackpadPayload.maxMoveDelta)
         lastTouchCaptureNs = captureNs
@@ -172,6 +188,9 @@ public struct TrackpadMotionCoalescer: Sendable {
 
     public mutating func accumulateScroll(sx: Double, sy: Double, captureNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         guard sx.isFinite, sy.isFinite else { return }
+        if hasPendingScroll {
+            coalescedSampleCount &+= 1
+        }
         pendingScrollX = TrackpadPayload.clamp(pendingScrollX + sx, limit: TrackpadPayload.maxScrollDelta)
         pendingScrollY = TrackpadPayload.clamp(pendingScrollY + sy, limit: TrackpadPayload.maxScrollDelta)
         lastTouchCaptureNs = captureNs
@@ -199,6 +218,69 @@ public struct TrackpadMotionCoalescer: Sendable {
         pendingScrollX = 0
         pendingScrollY = 0
         lastTouchCaptureNs = 0
+        coalescedSampleCount = 0
+    }
+}
+
+/// Velocity-adaptive pointer acceleration curve for iPhone-to-Mac trackpad motion.
+/// Keeps slow movements precise while accelerating normal and fast swipes smoothly,
+/// scaling both axes identically to preserve diagonal trajectory.
+public struct TrackpadPointerAccelerator: Sendable {
+    private var lastSampleTimestampNs: UInt64 = 0
+
+    public init() {}
+
+    public mutating func reset() {
+        lastSampleTimestampNs = 0
+    }
+
+    public static func gain(forSpeedPtPerSec speed: Double, sensitivity: Double) -> Double {
+        let clampedSensitivity = min(max(sensitivity, 0.25), 5.0)
+        guard speed.isFinite, speed > 0 else {
+            return 0.70 * clampedSensitivity
+        }
+
+        func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+            let t = min(max((x - edge0) / (edge1 - edge0), 0.0), 1.0)
+            return t * t * (3.0 - 2.0 * t)
+        }
+
+        let curveMultiplier: Double
+        if speed <= 60.0 {
+            curveMultiplier = 0.70
+        } else if speed <= 400.0 {
+            let u = smoothstep(60.0, 400.0, speed)
+            curveMultiplier = 0.70 + (2.05 - 0.70) * u
+        } else if speed <= 1400.0 {
+            let u = smoothstep(400.0, 1400.0, speed)
+            curveMultiplier = 2.05 + (3.60 - 2.05) * u
+        } else {
+            curveMultiplier = 3.60
+        }
+
+        return curveMultiplier * clampedSensitivity
+    }
+
+    public mutating func accelerate(
+        dx: Double,
+        dy: Double,
+        sensitivity: Double,
+        timestampNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> (dx: Double, dy: Double) {
+        guard dx.isFinite, dy.isFinite else { return (0, 0) }
+        let dtSeconds: Double
+        if lastSampleTimestampNs == 0 || timestampNs <= lastSampleTimestampNs {
+            dtSeconds = 1.0 / 60.0
+        } else {
+            let rawDt = Double(timestampNs &- lastSampleTimestampNs) / 1_000_000_000.0
+            dtSeconds = min(max(rawDt, 0.002), 0.05)
+        }
+        lastSampleTimestampNs = timestampNs
+
+        let distance = hypot(dx, dy)
+        let speed = distance / dtSeconds
+        let g = Self.gain(forSpeedPtPerSec: speed, sensitivity: sensitivity)
+        return (dx * g, dy * g)
     }
 }
 
@@ -253,5 +335,85 @@ public final class TrackpadPerfMetrics: @unchecked Sendable {
         lock.lock()
         samplesMs.removeAll()
         lock.unlock()
+    }
+}
+
+/// Pure, single-fire multi-touch system gesture recognizer for 3-finger and 4-finger swipes.
+/// Keeps 1-finger movement and 2-finger scrolling untouched while requiring deliberate distance,
+/// axis dominance, and velocity thresholds to trigger Mission Control or Space switching once per gesture.
+public struct TrackpadMultiTouchGestureDetector: Sendable {
+    public static let missionControlMinUpwardTravelPt: Double = 55.0
+    public static let spaceSwitchMinHorizontalTravelPt: Double = 60.0
+    public static let axisDominanceRatio: Double = 1.6
+    public static let minVelocityPtPerSec: Double = 180.0
+
+    private var trackedFingerCount: Int = 0
+    private var anchorX: Double = 0
+    private var anchorY: Double = 0
+    private var anchorTimestampNs: UInt64 = 0
+    private var hasFiredInCurrentTouchSession: Bool = false
+
+    public init() {}
+
+    public mutating func reset() {
+        trackedFingerCount = 0
+        anchorX = 0
+        anchorY = 0
+        anchorTimestampNs = 0
+        hasFiredInCurrentTouchSession = false
+    }
+
+    public mutating func update(
+        fingerCount: Int,
+        centroidX: Double,
+        centroidY: Double,
+        timestampNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> TrackpadPayload.Action? {
+        guard fingerCount >= 3, centroidX.isFinite, centroidY.isFinite else {
+            if fingerCount == 0 {
+                reset()
+            }
+            return nil
+        }
+
+        if hasFiredInCurrentTouchSession {
+            return nil
+        }
+
+        // Re-anchor whenever the active multi-finger count changes (e.g. 3rd or 4th finger lands).
+        if trackedFingerCount != fingerCount || anchorTimestampNs == 0 {
+            trackedFingerCount = fingerCount
+            anchorX = centroidX
+            anchorY = centroidY
+            anchorTimestampNs = timestampNs
+            return nil
+        }
+
+        let dx = centroidX - anchorX
+        let dy = centroidY - anchorY
+        let dtSeconds = max(Double(timestampNs &- anchorTimestampNs) / 1_000_000_000.0, 0.008)
+
+        if fingerCount == 3 {
+            // In UIKit coordinates, upward swipe produces negative dy.
+            let upwardDistance = -dy
+            let upwardVelocity = upwardDistance / dtSeconds
+            if upwardDistance >= Self.missionControlMinUpwardTravelPt,
+               upwardDistance >= abs(dx) * Self.axisDominanceRatio,
+               upwardVelocity >= Self.minVelocityPtPerSec {
+                hasFiredInCurrentTouchSession = true
+                return .missionControl
+            }
+        } else if fingerCount >= 4 {
+            let absDX = abs(dx)
+            let horizontalVelocity = absDX / dtSeconds
+            if absDX >= Self.spaceSwitchMinHorizontalTravelPt,
+               absDX >= abs(dy) * Self.axisDominanceRatio,
+               horizontalVelocity >= Self.minVelocityPtPerSec {
+                hasFiredInCurrentTouchSession = true
+                return dx < 0 ? .spaceLeft : .spaceRight
+            }
+        }
+
+        return nil
     }
 }

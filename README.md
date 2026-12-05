@@ -11,7 +11,7 @@ Native, zero-cloud local control for MacBook from iPhone over authenticated Wi-F
 [![Swift](https://img.shields.io/badge/Swift-5.9-F05138?logo=swift&logoColor=white)](https://swift.org)
 [![Platforms](https://img.shields.io/badge/Platforms-iOS%2017%2B%20%7C%20macOS%2014%2B-007AFF?logo=apple&logoColor=white)](https://developer.apple.com)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20Third--Party-34C759)](#privacy-and-local-first-design)
-[![Tests](https://img.shields.io/badge/HandshakeCore%20Tests-291%20Passing-34C759)](#running-tests)
+[![Tests](https://img.shields.io/badge/HandshakeCore%20Tests-295%20Passing-34C759)](#running-tests)
 
 <br />
 
@@ -35,7 +35,7 @@ Native, zero-cloud local control for MacBook from iPhone over authenticated Wi-F
 10. [Installation and Setup](#installation-and-setup)
 11. [Building the iOS and macOS Applications](#building-the-ios-and-macos-applications)
 12. [Running Tests](#running-tests)
-13. [Current V1 Status](#current-v1-status)
+13. [Current V2 Status](#current-v2-status)
 14. [Known Limitations](#known-limitations)
 15. [Future Development](#future-development)
 16. [Contributing](#contributing)
@@ -73,10 +73,9 @@ The primary iPhone interface (`iPhoneDashboardView`) provides one-tap access to 
 
 `KeyboardModeView` turns your iPhone into a reliable, ordered macOS keyboard powered by `ReliableKeyboardQueue`, supporting modifier keys (`Cmd`, `Ctrl`, `Opt`, `Shift`, `fn`), navigation keys (`Esc`, `Tab`, `Return`, arrows), and a live Focused Input Stream (`Delivered` / `Sending` / `Queued`).
 
-### Remote Trackpad (Experimental)
+### Remote Trackpad
 
-> [!NOTE]
-> **Experimental:** Remote Trackpad mode is currently experimental. While a 39-byte authenticated binary BLE fast path (`TrackpadBinaryFrame`) and touch surface with left/right click and drag controls exist in the codebase, physical iPhone-to-MacBook cursor responsiveness has not yet met production expectations.
+`KeyboardModeView` includes a full-surface Remote Trackpad powered by a 39-byte authenticated binary BLE fast path (`TrackpadBinaryFrame`), velocity-adaptive pointer acceleration (`TrackpadPointerAccelerator`), two-finger scrolling, tap-to-click, two-finger right-click, hold-to-drag, and native macOS multi-touch system gestures (**3-finger swipe up** for Mission Control, **4-finger horizontal swipe** for Desktop Space switching), with interactive sheet dismissal disabled while Trackpad mode is active.
 
 ### Secure Device Pairing
 
@@ -247,23 +246,23 @@ Run the full `HandshakeCore` unit, integration, and adversarial security test su
 swift test --package-path Packages/HandshakeCore
 ```
 
-- **Latest verified result on `integration/v1-plus-phase1`:** **291 tests passing, 0 failures** (covering `AdversarialNetworkTests`, `BLETransportTests`, `KeyboardFeatureTests`, `TrackpadFeatureTests`, `TransportSelectionTests`, `SecurityRemediationPhase1Tests`–`Phase3Tests`, `V1Phase1IntegrationTests`, and core crypto/storage suites).
+- **Latest verified result on `integration/v1-plus-phase1`:** **295 tests passing, 0 failures** (covering `AdversarialNetworkTests`, `BLETransportTests`, `CommandPipelineTests`, `KeyboardFeatureTests`, `SecureChannelTests`, `SessionAssuranceTests`, `TrackpadFeatureTests`, `TransportSelectionTests`, `SecurityRemediationPhase1Tests`–`Phase3Tests`, `V1Phase1IntegrationTests`, and core crypto/storage suites).
 - *Note:* Automated tests and simulator builds use loopback TCP and mock BLE channels and **do not replace physical-device validation** on real iPhone and MacBook hardware.
 
 ---
 
-## Current V1 Status
+## Current V2 Status
 
-- V1 core workflows (QR/BLE pairing, Sleep Mac, Remote Keyboard, Volume/Brightness controls, TrustStore revocation, SQLite audit logging, Disconnect/Reconnect, manual Wi-Fi/BLE transport selection, and Activity & Diagnostics) are implemented and verified by automated tests and macOS/iOS builds.
+- **Handshake V2 (Frozen Baseline):** All V2 features are implemented and verified by automated tests (`295/295` passing) and macOS/iOS builds: QR and BLE pairing, Wi-Fi and BLE transport selection, Remote Keyboard, Remote Trackpad with velocity-adaptive pointer acceleration and zero-dictionary binary BLE fast path, clicking/dragging/two-finger scrolling, 3-finger Mission Control and 4-finger Space switching gestures, Volume/Brightness controls, Sleep Mac, Activity & Diagnostics, Disconnect/Reconnect, and Keychain/TrustStore security.
 - Security hardening Phases 1–3.2 are documented in [SECURITY_FINAL_REVIEW.md](SECURITY_FINAL_REVIEW.md) and [RELEASE_CANDIDATE_V1_REPORT.md](RELEASE_CANDIDATE_V1_REPORT.md).
 
 ---
 
 ## Known Limitations
 
-- **Experimental Trackpad Responsiveness:** An experimental Keyboard/Trackpad toggle and 39-byte binary BLE fast path (`TrackpadBinaryFrame`) exist in the codebase, but physical iPhone-to-MacBook trackpad cursor performance has **not** met production expectations and is not marketed as a finished V1 feature.
-- **Physical UI Walkthrough Pending for Latest Polish:** While core V1 flows passed earlier physical-device acceptance testing ([V1_ACCEPTANCE_REPORT.md](V1_ACCEPTANCE_REPORT.md)), the newest dashboard polish, `ConnectionDiagnosticsView` Activity sheet, and manual transport selector still require an end-to-end physical iPhone + MacBook UI check.
-- **macOS Accessibility Dependency:** Remote keyboard and media/brightness key injection require explicit macOS Accessibility approval.
+- **macOS Space Switching Shortcut Dependency:** Apple provides no public API to switch Desktop Spaces directly without private SPIs, so 4-finger Space switching posts authenticated `Control + Left/Right Arrow` `CGEvent`s. This requires macOS Accessibility permission and default **Move left/right a space** shortcuts enabled in **System Settings → Keyboard → Keyboard Shortcuts → Mission Control**.
+- **macOS Accessibility Dependency:** Remote keyboard, trackpad pointer/click/scroll injection, and media/brightness key injection require explicit macOS Accessibility approval.
+- **Physical Device Re-Validation After Latest V2 Polish:** Ensure only one `Handshake-macOS` instance runs when testing locally (avoid leaving a suspended Xcode debug instance holding port `5894` alongside `/Applications/Handshake-macOS.app`).
 
 ---
 

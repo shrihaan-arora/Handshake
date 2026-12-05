@@ -88,6 +88,7 @@ public final class DashboardViewModel: ObservableObject {
     private var keyboardSequenceNumber: UInt64 = 0
     private var keyboardSessionId: String = UUID().uuidString
     private var trackpadCoalescer = TrackpadMotionCoalescer()
+    private var trackpadAccelerator = TrackpadPointerAccelerator()
     private var trackpadFlushTask: Task<Void, Never>?
     private var trackpadSequenceNumber: UInt64 = 0
     private var trackpadSessionId: String = UUID().uuidString
@@ -446,9 +447,14 @@ public final class DashboardViewModel: ObservableObject {
     public func handleTrackpadMove(dx: Double, dy: Double) {
         guard dx.isFinite, dy.isFinite else { return }
         trackpadGeneratedMoves += 1
-        let scaledX = dx * trackpadSensitivity
-        let scaledY = dy * trackpadSensitivity
-        trackpadCoalescer.accumulateMove(dx: scaledX, dy: scaledY)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let accelerated = trackpadAccelerator.accelerate(
+            dx: dx,
+            dy: dy,
+            sensitivity: trackpadSensitivity,
+            timestampNs: nowNs
+        )
+        trackpadCoalescer.accumulateMove(dx: accelerated.dx, dy: accelerated.dy, captureNs: nowNs)
         scheduleTrackpadFlushIfNeeded()
     }
 
@@ -472,6 +478,12 @@ public final class DashboardViewModel: ObservableObject {
         dispatchReliableTrackpadEvent(action: .click, button: button)
     }
 
+    public func handleTrackpadSystemGesture(_ action: TrackpadPayload.Action) {
+        guard action.isSystemGesture else { return }
+        flushPendingMotionBeforeButtonEvent()
+        dispatchReliableTrackpadEvent(action: action, button: nil)
+    }
+
     public func handleTrackpadButtonDown(_ button: TrackpadPayload.MouseButton) {
         flushPendingMotionBeforeButtonEvent()
         trackpadHeldButtons.insert(button)
@@ -490,6 +502,7 @@ public final class DashboardViewModel: ObservableObject {
         trackpadFlushTask?.cancel()
         trackpadFlushTask = nil
         trackpadCoalescer.reset()
+        trackpadAccelerator.reset()
         if !trackpadHeldButtons.isEmpty {
             trackpadHeldButtons.removeAll()
             isTrackpadDragging = false
@@ -609,10 +622,10 @@ public final class DashboardViewModel: ObservableObject {
                 }
 
                 let elapsedNs = DispatchTime.now().uptimeNanoseconds &- tickStartNs
-                let targetFrameNs: UInt64 = 16_000_000
+                let targetFrameNs: UInt64 = 4_000_000
                 if elapsedNs < targetFrameNs {
                     let remainingNs = targetFrameNs &- elapsedNs
-                    if remainingNs > 1_000_000 {
+                    if remainingNs > 500_000 {
                         try? await Task.sleep(nanoseconds: remainingNs)
                     }
                 }
@@ -633,19 +646,26 @@ public final class DashboardViewModel: ObservableObject {
         client: HandshakeClient,
         trustRecord: TrustRecord
     ) async -> HandshakeClient.TrackpadMotionSendResult {
-        let params = payload.toParameters()
-
         if client.hasActivePersistentBLESession(for: mac) {
-            let result = await client.sendUnacknowledgedTrackpadMotionWithResult(command, to: mac, parameters: params)
+            let frameType: TrackpadBinaryFrame.FrameType = (command == .trackpadScroll) ? .scroll : .moveRelative
+            let deltaX = (command == .trackpadScroll) ? payload.scrollX : payload.dx
+            let deltaY = (command == .trackpadScroll) ? payload.scrollY : payload.dy
+            let result = await client.sendUnacknowledgedTrackpadBinary(
+                frameType,
+                dx: deltaX,
+                dy: deltaY,
+                trackpadSequence: UInt32(truncatingIfNeeded: payload.sequenceNumber),
+                to: mac
+            )
             if result == .sent {
                 trackpadAcceptedByCB += 1
                 let elapsedNs = DispatchTime.now().uptimeNanoseconds &- payload.captureTimestampNs
                 trackpadLatencyMetrics.record(durationNs: elapsedNs)
-                if trackpadAcceptedByCB % 60 == 0 {
+                if trackpadAcceptedByCB % 120 == 0 {
                     let e2e = trackpadLatencyMetrics.summary()
                     let bleStats = client.bleTrackpadMetricsSummary()
-                    print(String(format: "[TrackpadPerf][iOS] gen=%d drain=%d cbAcc=%d bpSkip=%d e2e(p50=%.2f p95=%.2f p99=%.2f)ms seal(p50=%.2f p95=%.2f)ms cbWrite(p50=%.2f p95=%.2f)ms",
-                                 trackpadGeneratedMoves, trackpadCoalescedDrains, trackpadAcceptedByCB, trackpadBackpressureSkips,
+                    print(String(format: "[TrackpadPerf][iOS] gen=%d drain=%d coalesced=%d cbAcc=%d bpSkip=%d e2e(p50=%.2f p95=%.2f p99=%.2f)ms seal(p50=%.2f p95=%.2f)ms cbWrite(p50=%.2f p95=%.2f)ms",
+                                 trackpadGeneratedMoves, trackpadCoalescedDrains, trackpadCoalescer.coalescedSampleCount, trackpadAcceptedByCB, trackpadBackpressureSkips,
                                  e2e.p50Ms, e2e.p95Ms, e2e.p99Ms,
                                  bleStats.seal.p50Ms, bleStats.seal.p95Ms,
                                  bleStats.bleWrite.p50Ms, bleStats.bleWrite.p95Ms))
@@ -656,6 +676,8 @@ public final class DashboardViewModel: ObservableObject {
                 return .backpressure
             }
         }
+
+        let params = payload.toParameters()
 
         if await client.hasActivePersistentWiFiSession(for: mac) {
             guard let masterPSK = await resolveActiveMasterPSK(forPeerId: trustRecord.id) else {

@@ -196,6 +196,9 @@ public struct KeyboardModeView: View {
                                 onButtonUp: { button in
                                     viewModel.handleTrackpadButtonUp(button)
                                 },
+                                onSystemGesture: { action in
+                                    viewModel.handleTrackpadSystemGesture(action)
+                                },
                                 onCancelled: {
                                     viewModel.handleTrackpadCancelled()
                                 }
@@ -218,7 +221,7 @@ public struct KeyboardModeView: View {
                                     Image(systemName: "hand.draw")
                                         .font(.title2)
                                         .foregroundStyle(.tertiary)
-                                    Text("1-finger move • Tap click • 2-finger scroll/right-click • Hold to drag")
+                                    Text("1-finger move • 2-finger scroll • 3-finger up: Mission Control • 4-finger swipe: Spaces")
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
                                         .multilineTextAlignment(.center)
@@ -283,6 +286,7 @@ public struct KeyboardModeView: View {
                 viewModel.handleTrackpadCancelled()
             }
         }
+        .interactiveDismissDisabled(viewModel.activeRemoteInputMode == .trackpad)
     }
 
     private var transportDotColor: Color {
@@ -441,6 +445,7 @@ private struct TrackpadSurfaceView: UIViewRepresentable {
     let onTap: (TrackpadPayload.MouseButton) -> Void
     let onButtonDown: (TrackpadPayload.MouseButton) -> Void
     let onButtonUp: (TrackpadPayload.MouseButton) -> Void
+    let onSystemGesture: (TrackpadPayload.Action) -> Void
     let onCancelled: () -> Void
 
     func makeUIView(context: Context) -> TrackpadTouchUIView {
@@ -450,6 +455,7 @@ private struct TrackpadSurfaceView: UIViewRepresentable {
         view.onTap = onTap
         view.onButtonDown = onButtonDown
         view.onButtonUp = onButtonUp
+        view.onSystemGesture = onSystemGesture
         view.onCancelled = onCancelled
         return view
     }
@@ -460,6 +466,7 @@ private struct TrackpadSurfaceView: UIViewRepresentable {
         uiView.onTap = onTap
         uiView.onButtonDown = onButtonDown
         uiView.onButtonUp = onButtonUp
+        uiView.onSystemGesture = onSystemGesture
         uiView.onCancelled = onCancelled
     }
 }
@@ -470,6 +477,7 @@ private final class TrackpadTouchUIView: UIView {
     var onTap: ((TrackpadPayload.MouseButton) -> Void)?
     var onButtonDown: ((TrackpadPayload.MouseButton) -> Void)?
     var onButtonUp: ((TrackpadPayload.MouseButton) -> Void)?
+    var onSystemGesture: ((TrackpadPayload.Action) -> Void)?
     var onCancelled: (() -> Void)?
 
     private var activeTouches: Set<UITouch> = []
@@ -478,6 +486,7 @@ private final class TrackpadTouchUIView: UIView {
     private var totalDistance: CGFloat = 0
     private var isDraggingLeft: Bool = false
     private var dragTimer: Timer?
+    private var multiTouchDetector = TrackpadMultiTouchGestureDetector()
 
     private let lightFeedback = UIImpactFeedbackGenerator(style: .light)
     private let mediumFeedback = UIImpactFeedbackGenerator(style: .medium)
@@ -490,6 +499,11 @@ private final class TrackpadTouchUIView: UIView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        // Prevent parent sheet/scroll gesture recognizers from hijacking trackpad touches.
+        false
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -511,7 +525,28 @@ private final class TrackpadTouchUIView: UIView {
             scheduleDragTimer()
         } else {
             cancelDragTimer()
+            if activeTouches.count >= 3 {
+                let centroid = activeTouchCentroid()
+                _ = multiTouchDetector.update(
+                    fingerCount: activeTouches.count,
+                    centroidX: Double(centroid.x),
+                    centroidY: Double(centroid.y)
+                )
+            }
         }
+    }
+
+    private func activeTouchCentroid() -> CGPoint {
+        guard !activeTouches.isEmpty else { return .zero }
+        var sumX: CGFloat = 0
+        var sumY: CGFloat = 0
+        for touch in activeTouches {
+            let loc = touch.location(in: self)
+            sumX += loc.x
+            sumY += loc.y
+        }
+        let count = CGFloat(activeTouches.count)
+        return CGPoint(x: sumX / count, y: sumY / count)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -532,7 +567,7 @@ private final class TrackpadTouchUIView: UIView {
             if dx != 0 || dy != 0 {
                 onMove?(dx, dy)
             }
-        } else if activeTouches.count >= 2 {
+        } else if activeTouches.count == 2 {
             cancelDragTimer()
             var sumDX: CGFloat = 0
             var sumDY: CGFloat = 0
@@ -551,6 +586,17 @@ private final class TrackpadTouchUIView: UIView {
                 if avgDX != 0 || avgDY != 0 {
                     onScroll?(Double(avgDX), Double(avgDY))
                 }
+            }
+        } else if activeTouches.count >= 3 {
+            cancelDragTimer()
+            let centroid = activeTouchCentroid()
+            if let gesture = multiTouchDetector.update(
+                fingerCount: activeTouches.count,
+                centroidX: Double(centroid.x),
+                centroidY: Double(centroid.y)
+            ) {
+                mediumFeedback.impactOccurred()
+                onSystemGesture?(gesture)
             }
         }
     }
@@ -579,6 +625,7 @@ private final class TrackpadTouchUIView: UIView {
             }
             maxTouchCount = 0
             totalDistance = 0
+            multiTouchDetector.reset()
         }
     }
 
@@ -587,6 +634,7 @@ private final class TrackpadTouchUIView: UIView {
         activeTouches.removeAll()
         maxTouchCount = 0
         totalDistance = 0
+        multiTouchDetector.reset()
         if isDraggingLeft {
             isDraggingLeft = false
         }
