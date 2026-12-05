@@ -647,6 +647,35 @@ public final class HandshakeClient: Sendable {
         persistentBLEClient.metricsSnapshot()
     }
 
+    /// Zero-dictionary fast path for high-frequency trackpad motion/scroll updates over
+    /// the active authenticated BLE session.
+    public func sendUnacknowledgedTrackpadBinary(
+        _ frameType: TrackpadBinaryFrame.FrameType,
+        dx: Double,
+        dy: Double,
+        trackpadSequence: UInt32,
+        to targetMac: DeviceIdentity
+    ) async -> TrackpadMotionSendResult {
+        guard persistentBLEClient.hasActiveAuthenticatedSession(forHostPublicKeyHex: targetMac.publicKeyHex) else {
+            return .unavailable
+        }
+        do {
+            try await persistentBLEClient.sendUnacknowledgedTrackpadBinary(
+                frameType: frameType,
+                dx: dx,
+                dy: dy,
+                trackpadSequence: trackpadSequence,
+                trustedHost: targetMac
+            )
+            return .sent
+        } catch let bleErr as BLETransportError where bleErr == .backpressure {
+            return .backpressure
+        } catch {
+            print("[TrackpadDiag][Client] ble_fast_path_send_failed cmd=\(frameType.commandType.rawValue) error=\(error.localizedDescription)")
+            return .unavailable
+        }
+    }
+
     /// Sends an unacknowledged trackpad motion/scroll update over the active authenticated
     /// BLE session without Wi-Fi fallback or blocking ACK wait, distinguishing backpressure from disconnect.
     public func sendUnacknowledgedTrackpadMotionWithResult(

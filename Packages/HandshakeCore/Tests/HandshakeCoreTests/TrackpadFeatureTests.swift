@@ -1238,4 +1238,109 @@ final class TrackpadFeatureTests: XCTestCase {
         XCTAssertEqual(snap.injectorPermissionDenied, 1)
         XCTAssertEqual(snap.lastRejectionReason, "injector_permission_denied")
     }
+
+    func testPointerAccelerationCurveAndDiagonalConsistency() {
+        let slowGain = TrackpadPointerAccelerator.gain(forSpeedPtPerSec: 30.0, sensitivity: 1.6)
+        let normalGain = TrackpadPointerAccelerator.gain(forSpeedPtPerSec: 230.0, sensitivity: 1.6)
+        let fastGain = TrackpadPointerAccelerator.gain(forSpeedPtPerSec: 1600.0, sensitivity: 1.6)
+
+        XCTAssertEqual(slowGain, 0.70 * 1.6, accuracy: 0.0001)
+        XCTAssertGreaterThan(normalGain, slowGain)
+        XCTAssertGreaterThan(fastGain, normalGain)
+        XCTAssertEqual(fastGain, 3.60 * 1.6, accuracy: 0.0001)
+
+        var accelerator = TrackpadPointerAccelerator()
+        let first = accelerator.accelerate(dx: 3.0, dy: 4.0, sensitivity: 1.6, timestampNs: 1_000_000_000)
+        let second = accelerator.accelerate(dx: 12.0, dy: 16.0, sensitivity: 1.6, timestampNs: 1_016_000_000)
+
+        XCTAssertEqual(first.dy / first.dx, 4.0 / 3.0, accuracy: 0.0001)
+        XCTAssertEqual(second.dy / second.dx, 4.0 / 3.0, accuracy: 0.0001)
+    }
+
+    func testCoalescerTracksCoalescedSampleCount() {
+        var coalescer = TrackpadMotionCoalescer()
+        coalescer.accumulateMove(dx: 2.0, dy: 1.0, captureNs: 100)
+        XCTAssertEqual(coalescer.coalescedSampleCount, 0)
+        coalescer.accumulateMove(dx: 3.0, dy: 2.0, captureNs: 200)
+        coalescer.accumulateMove(dx: 1.5, dy: -0.5, captureNs: 300)
+        XCTAssertEqual(coalescer.coalescedSampleCount, 2)
+        let drained = coalescer.drainMove()
+        XCTAssertEqual(drained?.dx ?? 0, 6.5, accuracy: 0.0001)
+        XCTAssertEqual(drained?.dy ?? 0, 2.5, accuracy: 0.0001)
+    }
+
+    func testMultiTouchSystemGestureDetectorThresholdsAndSingleFire() {
+        var detector = TrackpadMultiTouchGestureDetector()
+
+        // 1-finger and 2-finger never trigger system gestures
+        XCTAssertNil(detector.update(fingerCount: 1, centroidX: 100, centroidY: 200, timestampNs: 1_000_000_000))
+        XCTAssertNil(detector.update(fingerCount: 2, centroidX: 100, centroidY: 100, timestampNs: 1_100_000_000))
+
+        // 3-finger upward swipe triggers Mission Control exactly once
+        XCTAssertNil(detector.update(fingerCount: 3, centroidX: 150, centroidY: 300, timestampNs: 2_000_000_000))
+        XCTAssertEqual(
+            detector.update(fingerCount: 3, centroidX: 152, centroidY: 220, timestampNs: 2_120_000_000),
+            .missionControl
+        )
+        // Continued upward movement in same gesture does not re-fire
+        XCTAssertNil(detector.update(fingerCount: 3, centroidX: 152, centroidY: 140, timestampNs: 2_200_000_000))
+
+        // Reset allows next gesture; slow drift does not fire
+        detector.reset()
+        XCTAssertNil(detector.update(fingerCount: 3, centroidX: 150, centroidY: 300, timestampNs: 3_000_000_000))
+        XCTAssertNil(detector.update(fingerCount: 3, centroidX: 150, centroidY: 230, timestampNs: 4_500_000_000))
+
+        // 4-finger swipe left triggers spaceLeft once
+        detector.reset()
+        XCTAssertNil(detector.update(fingerCount: 4, centroidX: 250, centroidY: 200, timestampNs: 5_000_000_000))
+        XCTAssertEqual(
+            detector.update(fingerCount: 4, centroidX: 160, centroidY: 205, timestampNs: 5_150_000_000),
+            .spaceLeft
+        )
+        XCTAssertNil(detector.update(fingerCount: 4, centroidX: 100, centroidY: 205, timestampNs: 5_220_000_000))
+
+        // 4-finger swipe right triggers spaceRight once
+        detector.reset()
+        XCTAssertNil(detector.update(fingerCount: 4, centroidX: 120, centroidY: 200, timestampNs: 6_000_000_000))
+        XCTAssertEqual(
+            detector.update(fingerCount: 4, centroidX: 210, centroidY: 202, timestampNs: 6_150_000_000),
+            .spaceRight
+        )
+    }
+
+    func testSystemGesturePayloadRoundTripAndInjectorDeduplication() async {
+        for action in [TrackpadPayload.Action.missionControl, .spaceLeft, .spaceRight] {
+            let payload = TrackpadPayload(action: action, sequenceNumber: 42, sessionId: "sess-1")
+            let decoded = TrackpadPayload.from(parameters: payload.toParameters())
+            XCTAssertEqual(decoded?.action, action)
+            XCTAssertEqual(decoded?.sequenceNumber, 42)
+        }
+
+        final class Counter: @unchecked Sendable {
+            var actions: [TrackpadPayload.Action] = []
+        }
+        let counter = Counter()
+        let injector = MacTrackpadInjector(
+            customHandler: { payload in
+                counter.actions.append(payload.action)
+                return true
+            },
+            accessibilityChecker: { true }
+        )
+
+        let mc = TrackpadPayload(action: .missionControl, sequenceNumber: 1, sessionId: "s1")
+        let sl = TrackpadPayload(action: .spaceLeft, sequenceNumber: 2, sessionId: "s1")
+        let sr = TrackpadPayload(action: .spaceRight, sequenceNumber: 3, sessionId: "s1")
+
+        let r1 = await injector.inject(payload: mc)
+        let r1Dup = await injector.inject(payload: mc)
+        let r2 = await injector.inject(payload: sl)
+        let r3 = await injector.inject(payload: sr)
+
+        XCTAssertEqual(r1, .executed)
+        XCTAssertEqual(r1Dup, .duplicateIgnored(1))
+        XCTAssertEqual(r2, .executed)
+        XCTAssertEqual(r3, .executed)
+        XCTAssertEqual(counter.actions, [.missionControl, .spaceLeft, .spaceRight])
+    }
 }

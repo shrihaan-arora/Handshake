@@ -1,5 +1,6 @@
 #if os(macOS)
 import Foundation
+import AppKit
 import CoreGraphics
 import ApplicationServices
 
@@ -35,6 +36,11 @@ public actor MacTrackpadInjector {
     private var heldButtons: Set<TrackpadPayload.MouseButton> = []
     private var cachedDesktopBounds: CGRect = .null
     private var cachedDesktopBoundsTimestampNs: UInt64 = 0
+    private let cachedEventSource: CGEventSource?
+    private var cachedAXTrusted: Bool = false
+    private var cachedAXTrustedTimestampNs: UInt64 = 0
+    private var pendingDeltaX: Double = 0
+    private var pendingDeltaY: Double = 0
     public let metrics = TrackpadPerfMetrics()
     private var injectedCount: Int = 0
 
@@ -44,6 +50,7 @@ public actor MacTrackpadInjector {
     ) {
         self.customHandler = customHandler
         self.accessibilityChecker = accessibilityChecker
+        self.cachedEventSource = (customHandler == nil) ? CGEventSource(stateID: .combinedSessionState) : nil
     }
 
     public func currentHeldButtons() -> Set<TrackpadPayload.MouseButton> {
@@ -58,10 +65,21 @@ public actor MacTrackpadInjector {
         injectedCount
     }
 
+    private func isAccessibilityAuthorized() -> Bool {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if cachedAXTrusted && (nowNs &- cachedAXTrustedTimestampNs) < 1_000_000_000 {
+            return true
+        }
+        let trusted = accessibilityChecker()
+        cachedAXTrusted = trusted
+        cachedAXTrustedTimestampNs = nowNs
+        return trusted
+    }
+
     public func inject(payload: TrackpadPayload) -> InjectionResult {
         let injectStartNs = DispatchTime.now().uptimeNanoseconds
 
-        if customHandler == nil, !accessibilityChecker() {
+        if customHandler == nil, !isAccessibilityAuthorized() {
             heldButtons.removeAll()
             print("[TrackpadDiag][Injector] permission_denied axTrusted=false action=\(payload.action.rawValue) seq=\(payload.sequenceNumber)")
             return .permissionDenied("Mac requires Accessibility permission to control the cursor. Grant permission in System Settings > Privacy & Security > Accessibility.")
@@ -71,11 +89,13 @@ public actor MacTrackpadInjector {
             lastSessionId = payload.sessionId
             lastReliableSequence = 0
             lastMotionSequence = 0
+            pendingDeltaX = 0
+            pendingDeltaY = 0
         }
 
         let isReliableEvent: Bool
         switch payload.action {
-        case .buttonDown, .buttonUp, .click, .releaseAllButtons:
+        case .buttonDown, .buttonUp, .click, .releaseAllButtons, .missionControl, .spaceLeft, .spaceRight:
             isReliableEvent = true
         case .moveRelative, .scroll:
             isReliableEvent = false
@@ -103,7 +123,7 @@ public actor MacTrackpadInjector {
             return ok ? .executed : .failed("Custom trackpad handler rejected payload")
         }
 
-        let source = CGEventSource(stateID: .combinedSessionState)
+        let source = cachedEventSource ?? CGEventSource(stateID: .combinedSessionState)
         let result: InjectionResult
 
         switch payload.action {
@@ -130,6 +150,12 @@ public actor MacTrackpadInjector {
             result = (downRes.isSuccess && upRes.isSuccess) ? .executed : .failed("Click injection failed")
         case .releaseAllButtons:
             result = performReleaseAllButtons(source: source)
+        case .missionControl:
+            result = performMissionControl()
+        case .spaceLeft:
+            result = postSpaceSwitch(virtualKey: 0x7B, source: source)
+        case .spaceRight:
+            result = postSpaceSwitch(virtualKey: 0x7C, source: source)
         }
 
         metrics.record(durationNs: DispatchTime.now().uptimeNanoseconds - injectStartNs)
@@ -165,7 +191,7 @@ public actor MacTrackpadInjector {
             }
         case .releaseAllButtons:
             heldButtons.removeAll()
-        case .moveRelative, .scroll:
+        case .moveRelative, .scroll, .missionControl, .spaceLeft, .spaceRight:
             break
         }
     }
@@ -223,8 +249,15 @@ public actor MacTrackpadInjector {
         ) else {
             return .failed("Failed to create CGEvent mouse move")
         }
-        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx.rounded()))
-        event.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy.rounded()))
+        pendingDeltaX += dx
+        pendingDeltaY += dy
+        let intDeltaX = Int64(pendingDeltaX.rounded(.towardZero))
+        let intDeltaY = Int64(pendingDeltaY.rounded(.towardZero))
+        pendingDeltaX -= Double(intDeltaX)
+        pendingDeltaY -= Double(intDeltaY)
+
+        event.setIntegerValueField(.mouseEventDeltaX, value: intDeltaX)
+        event.setIntegerValueField(.mouseEventDeltaY, value: intDeltaY)
         event.post(tap: .cghidEventTap)
         return .executed
     }
@@ -264,6 +297,27 @@ public actor MacTrackpadInjector {
             return .failed("Failed to create CGEvent scroll")
         }
         event.post(tap: .cghidEventTap)
+        return .executed
+    }
+
+    private func performMissionControl() -> InjectionResult {
+        let missionControlURL = URL(fileURLWithPath: "/System/Applications/Mission Control.app")
+        guard FileManager.default.fileExists(atPath: missionControlURL.path) else {
+            return .failed("Mission Control.app not found")
+        }
+        let opened = NSWorkspace.shared.open(missionControlURL)
+        return opened ? .executed : .failed("Failed to launch Mission Control")
+    }
+
+    private func postSpaceSwitch(virtualKey: CGKeyCode, source: CGEventSource?) -> InjectionResult {
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) else {
+            return .failed("Failed to create CGEvent for Space switch")
+        }
+        keyDown.flags = .maskControl
+        keyUp.flags = .maskControl
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
         return .executed
     }
 

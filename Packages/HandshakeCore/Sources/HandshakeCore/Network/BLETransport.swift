@@ -154,6 +154,17 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
     private var rxCGEventPostFailuresCount: Int = 0
     private var rxLastRejectionReason: String? = nil
     private let rxReceiveToInjectMetrics = TrackpadPerfMetrics()
+    private var lastTrustSeenUpdateNs: UInt64 = 0
+
+    private func shouldUpdateTrustLastSeen(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if lastTrustSeenUpdateNs == 0 || (nowNs &- lastTrustSeenUpdateNs) >= 5_000_000_000 {
+            lastTrustSeenUpdateNs = nowNs
+            return true
+        }
+        return false
+    }
 
     public func binaryTrackpadRxDiagnosticsSnapshot() -> BinaryTrackpadRxDiagnosticsSnapshot {
         lock.lock()
@@ -459,7 +470,10 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
     public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         for request in requests {
             if request.characteristic.uuid == BLEConstants.commandCharacteristicUUID, let data = request.value {
-                print("[BLEPeripheralHost] Received GATT write slice: \(data.count) bytes from central \(request.central.identifier)")
+                let isBinaryTrackpadSlice = data.count == 44 && data[data.startIndex + 5] == TrackpadBinaryFrame.magicByte
+                if !isBinaryTrackpadSlice {
+                    print("[BLEPeripheralHost] Received GATT write slice: \(data.count) bytes from central \(request.central.identifier)")
+                }
                 let now = Date()
                 lock.lock()
                 if let activeId = activeReassemblyCentralId,
@@ -893,7 +907,9 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                 return
             }
 
-            try? await trustStore.updateLastSeen(id: trustRecord.id, persistInterval: 30.0)
+            if shouldUpdateTrustLastSeen() {
+                try? await trustStore.updateLastSeen(id: trustRecord.id, persistInterval: 30.0)
+            }
 
             let payload: TrackpadPayload
             switch decoded.frameType {
@@ -1086,7 +1102,9 @@ public final class BLEPeripheralHost: NSObject, CBPeripheralManagerDelegate, @un
                 return
             }
 
-            try? await trustStore.updateLastSeen(id: trustRecord.id, persistInterval: 30.0)
+            if shouldUpdateTrustLastSeen() {
+                try? await trustStore.updateLastSeen(id: trustRecord.id, persistInterval: 30.0)
+            }
             if message.command.isTrackpadControl && !message.command.isUnacknowledgedFastPath {
                 print("[TrackpadDiag][MacBLE] received cmd=\(message.command.rawValue) seq=\(message.parameters["tp_seq"] ?? "nil") action=\(message.parameters["tp_a"] ?? "nil") fastPath=false")
             }
@@ -1888,14 +1906,6 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
         guard commandType.isUnacknowledgedFastPath else {
             throw BLETransportError.transferFailed("Command \(commandType.rawValue) requires acknowledged delivery")
         }
-        guard let session = getActiveSession(forHostPublicKeyHex: trustedHost.publicKeyHex),
-              !session.isExpired() else {
-            throw BLETransportError.disconnected
-        }
-        guard isReadyForUnacknowledgedWrite else {
-            throw BLETransportError.backpressure
-        }
-
         guard let payload = TrackpadPayload.from(parameters: parameters) else {
             throw BLETransportError.transferFailed("Invalid trackpad payload parameters")
         }
@@ -1916,14 +1926,40 @@ public final class BLECentralClient: NSObject, CBCentralManagerDelegate, CBPerip
             throw BLETransportError.transferFailed("Command \(commandType.rawValue) requires acknowledged delivery")
         }
 
+        try await sendUnacknowledgedTrackpadBinary(
+            frameType: frameType,
+            dx: deltaX,
+            dy: deltaY,
+            trackpadSequence: UInt32(truncatingIfNeeded: payload.sequenceNumber),
+            trustedHost: trustedHost
+        )
+    }
+
+    /// Zero-dictionary binary fast path: seals and transmits a compact 39-byte trackpad frame
+    /// directly without `[String: String]` allocation or string formatting/parsing.
+    public func sendUnacknowledgedTrackpadBinary(
+        frameType: TrackpadBinaryFrame.FrameType,
+        dx: Double,
+        dy: Double,
+        trackpadSequence: UInt32,
+        trustedHost: DeviceIdentity
+    ) async throws {
+        guard let session = getActiveSession(forHostPublicKeyHex: trustedHost.publicKeyHex),
+              !session.isExpired() else {
+            throw BLETransportError.disconnected
+        }
+        guard isReadyForUnacknowledgedWrite else {
+            throw BLETransportError.backpressure
+        }
+
         let sealStartNs = DispatchTime.now().uptimeNanoseconds
         let seq = await sequenceCounter.nextOutgoing()
         let binaryFrame = try TrackpadBinaryFrame.seal(
             frameType: frameType,
-            dx: deltaX,
-            dy: deltaY,
+            dx: dx,
+            dy: dy,
             sequenceNumber: seq,
-            trackpadSequence: UInt32(truncatingIfNeeded: payload.sequenceNumber),
+            trackpadSequence: trackpadSequence,
             sessionId: session.sessionId,
             sessionKey: session.clientToHostKey,
             nonceSalt: session.clientToHostNonceSalt
